@@ -42,6 +42,9 @@ app.get('/', (req, res) => {
 // Online (Render + Aiven): zet DATABASE_URL, bijv.
 //   mysql://avnadmin:wachtwoord@host.aivencloud.com:12345/defaultdb?ssl-mode=REQUIRED
 // of de losse variabelen DB_HOST, DB_USER, DB_PASSWORD, DB_NAME, DB_PORT (+ DB_SSL=true).
+// Een DATABASE_URL die begint met postgres:// gebruikt PostgreSQL (bijv. gratis bij Aiven).
+const isPostgres = /^postgres(ql)?:\/\//i.test(process.env.DATABASE_URL || '');
+
 function maakDbConfig() {
   if (process.env.DATABASE_URL) {
     const url = new URL(process.env.DATABASE_URL);
@@ -51,7 +54,7 @@ function maakDbConfig() {
       user: decodeURIComponent(url.username),
       password: decodeURIComponent(url.password),
       database: decodeURIComponent(url.pathname.replace(/^\//, '')) || 'defaultdb',
-      port: Number(url.port) || 3306,
+      port: Number(url.port) || (isPostgres ? 5432 : 3306),
       ssl: sslMode && sslMode !== 'DISABLED' ? maakSsl() : undefined
     };
   }
@@ -76,7 +79,7 @@ function maakSsl() {
 const dbConfig = maakDbConfig();
 const isLokaleDb = ['localhost', '127.0.0.1'].includes(dbConfig.host);
 // Laat in de log zien welke database gebruikt wordt (zonder wachtwoord)
-console.log(`🗄️ Database: ${dbConfig.user}@${dbConfig.host}:${dbConfig.port}/${dbConfig.database}` +
+console.log(`🗄️ Database (${isPostgres ? 'PostgreSQL' : 'MySQL'}): ${dbConfig.user}@${dbConfig.host}:${dbConfig.port}/${dbConfig.database}` +
   ` (SSL: ${dbConfig.ssl ? 'aan' : 'uit'}, bron: ${process.env.DATABASE_URL ? 'DATABASE_URL' : 'DB_*-variabelen of standaard'})`);
 if (process.env.RENDER && isLokaleDb) {
   console.warn('⚠️ Je draait op Render maar DATABASE_URL is niet ingesteld! Zet de Aiven Service URI in Environment.');
@@ -89,6 +92,60 @@ function dbOfflineTekst() {
 }
 
 let db = null;
+
+// PostgreSQL-verbinding met dezelfde vorm als mysql2, zodat de rest van de code
+// niets hoeft te weten: db.query(sql, waarden) geeft [rijen] of [{ affectedRows, insertId }].
+function maakPostgresDb() {
+  const { Pool } = require('pg');
+  const pool = new Pool({
+    host: dbConfig.host,
+    user: dbConfig.user,
+    password: dbConfig.password,
+    database: dbConfig.database,
+    port: dbConfig.port,
+    ssl: dbConfig.ssl,
+    max: 5,
+    connectionTimeoutMillis: 10000,
+    query_timeout: 10000
+  });
+  pool.on('error', e => console.warn('⚠️ PostgreSQL-fout:', e.message));
+
+  return {
+    async query(sql, waarden = []) {
+      let n = 0;
+      let tekst = sql.replace(/\?/g, () => '$' + (++n)).replace(/`/g, '"'); // ? -> $1, `x` -> "x"
+      const isInsert = /^\s*INSERT/i.test(tekst);
+      if (isInsert && !/RETURNING/i.test(tekst)) tekst += ' RETURNING id';
+      let r;
+      try {
+        r = await pool.query(tekst, waarden);
+      } catch (e) {
+        if (e.code === '23505') e.code = 'ER_DUP_ENTRY';                 // unieke waarde bestaat al
+        else if (e.code === '57014' || /timeout/i.test(e.message)) e.code = 'PROTOCOL_SEQUENCE_TIMEOUT';
+        throw e;
+      }
+      if (r.command === 'SELECT') return [r.rows];
+      return [{ affectedRows: r.rowCount, insertId: isInsert ? r.rows[0]?.id : undefined }];
+    }
+  };
+}
+
+async function maakPostgresTabel(database) {
+  await database.query(`
+    CREATE TABLE IF NOT EXISTS gebruikers (
+      id SERIAL PRIMARY KEY,
+      gebruikersnaam VARCHAR(50) NOT NULL UNIQUE,
+      wachtwoord VARCHAR(255) NOT NULL,
+      elo INT DEFAULT 1200,
+      gewonnen INT DEFAULT 0,
+      verloren INT DEFAULT 0,
+      remise INT DEFAULT 0,
+      foto TEXT NULL,
+      aangemaakt_op TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+  await database.query('ALTER TABLE gebruikers ADD COLUMN IF NOT EXISTS foto TEXT NULL');
+}
 
 // Initialiseer of haal de database op (met automatische herverbinding)
 async function getDatabase() {
@@ -103,6 +160,14 @@ async function getDatabase() {
   }
 
   try {
+    if (isPostgres) {
+      const pgDb = maakPostgresDb();
+      await maakPostgresTabel(pgDb);
+      db = pgDb;
+      console.log('✅ PostgreSQL Database verbonden & tabel `gebruikers` is klaar!');
+      return db;
+    }
+
     // Database aanmaken als die nog niet bestaat. Online mag dat soms niet
     // (de database bestaat daar al), dus een fout hier is geen probleem.
     try {
@@ -160,7 +225,7 @@ async function getDatabase() {
   } catch (err) {
     db = null;
     laatsteDbFout = err.code || err.message;
-    console.warn(`⚠️ MySQL verbinding mislukt met ${dbConfig.host}:${dbConfig.port}:`, err.code || '', err.message);
+    console.warn(`⚠️ Database-verbinding mislukt met ${dbConfig.host}:${dbConfig.port}:`, err.code || '', err.message);
     return null;
   }
 }
