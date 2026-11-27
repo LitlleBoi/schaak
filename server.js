@@ -74,6 +74,19 @@ function maakSsl() {
 }
 
 const dbConfig = maakDbConfig();
+const isLokaleDb = ['localhost', '127.0.0.1'].includes(dbConfig.host);
+// Laat in de log zien welke database gebruikt wordt (zonder wachtwoord)
+console.log(`🗄️ Database: ${dbConfig.user}@${dbConfig.host}:${dbConfig.port}/${dbConfig.database}` +
+  ` (SSL: ${dbConfig.ssl ? 'aan' : 'uit'}, bron: ${process.env.DATABASE_URL ? 'DATABASE_URL' : 'DB_*-variabelen of standaard'})`);
+if (process.env.RENDER && isLokaleDb) {
+  console.warn('⚠️ Je draait op Render maar DATABASE_URL is niet ingesteld! Zet de Aiven Service URI in Environment.');
+}
+let laatsteDbFout = '';
+function dbOfflineTekst() {
+  return isLokaleDb
+    ? 'Kan geen verbinding maken met MySQL. Start MySQL in het XAMPP Control Panel!'
+    : `Kan geen verbinding maken met de online database (${laatsteDbFout || 'onbekende fout'}).`;
+}
 
 let db = null;
 
@@ -146,7 +159,8 @@ async function getDatabase() {
     return db;
   } catch (err) {
     db = null;
-    console.warn('⚠️ MySQL verbinding mislukt (is MySQL gestart in XAMPP?):', err.message);
+    laatsteDbFout = err.code || err.message;
+    console.warn(`⚠️ MySQL verbinding mislukt met ${dbConfig.host}:${dbConfig.port}:`, err.code || '', err.message);
     return null;
   }
 }
@@ -260,7 +274,7 @@ app.post('/api/registreren', async (req, res) => {
     return res.status(503).json({
       success: false,
       code: 'MYSQL_OFFLINE',
-      fout: 'Kan geen verbinding maken met MySQL. Start MySQL in het XAMPP Control Panel!'
+      fout: dbOfflineTekst()
     });
   }
 
@@ -306,7 +320,7 @@ app.post('/api/registreren', async (req, res) => {
     return res.status(500).json({
       success: false,
       fout: err.code === 'ECONNREFUSED'
-        ? 'MySQL is offline. Start MySQL in het XAMPP Control Panel!'
+        ? dbOfflineTekst()
         : err.code === 'PROTOCOL_SEQUENCE_TIMEOUT' ? 'MySQL reageert niet. Herstart MySQL in het XAMPP Control Panel.' : 'Database fout bij registreren.'
     });
   }
@@ -330,7 +344,7 @@ app.post('/api/inloggen', async (req, res) => {
     return res.status(503).json({
       success: false,
       code: 'MYSQL_OFFLINE',
-      fout: 'Kan geen verbinding maken met MySQL. Start MySQL in het XAMPP Control Panel!'
+      fout: dbOfflineTekst()
     });
   }
 
@@ -386,7 +400,7 @@ app.post('/api/inloggen', async (req, res) => {
     return res.status(500).json({
       success: false,
       fout: err.code === 'ECONNREFUSED'
-        ? 'MySQL is offline. Start MySQL in het XAMPP Control Panel!'
+        ? dbOfflineTekst()
         : err.code === 'PROTOCOL_SEQUENCE_TIMEOUT' ? 'MySQL reageert niet. Herstart MySQL in het XAMPP Control Panel.' : 'Database fout bij inloggen.'
     });
   }
@@ -415,7 +429,7 @@ app.post('/api/profielfoto', async (req, res) => {
     return res.status(503).json({
       success: false,
       code: 'MYSQL_OFFLINE',
-      fout: 'Kan geen verbinding maken met MySQL. Start MySQL in het XAMPP Control Panel!'
+      fout: dbOfflineTekst()
     });
   }
 
