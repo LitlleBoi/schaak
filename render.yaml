@@ -1,0 +1,19 @@
+# Render Blueprint: maakt de gratis webservice voor het schaakspel aan.
+# Gebruik: Render dashboard -> New -> Blueprint -> kies deze GitHub-repo.
+services:
+  - type: web
+    name: schaak
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /
+    envVars:
+      - key: NODE_VERSION
+        value: 20
+      # Service URI van je Aiven MySQL-database (vul je zelf in op Render)
+      - key: DATABASE_URL
+        sync: false
+      # Geheim voor de inlog-tokens; Render maakt automatisch een willekeurige waarde
+      - key: SESSIE_GEHEIM
+        generateValue: true

@@ -41,10 +41,14 @@ main{display:flex;flex-direction:column;align-items:center;padding:28px 16px 48p
 .kaart h2{background:var(--olijf);width:100%;text-align:center;font-weight:400;font-size:36px;
   padding:8px;border-radius:22px;box-shadow:0 3px 6px rgba(0,0,0,.35)}
 .tijden{display:flex;gap:10px;justify-content:center}
-.klein{white-space:nowrap;background:var(--olijf);color:#fff;border:0;border-radius:24px;font:inherit;font-size:18px;
-  padding:8px 20px;cursor:pointer;box-shadow:0 3px 6px rgba(0,0,0,.35);transition:.15s}
-.klein:hover{background:var(--lime)}
-.klein.lime{background:var(--lime)}
+/* Knoppen in chess.com-stijl: fel groen, vetgedrukt, licht afgerond, dun donker randje onderaan */
+.klein{white-space:nowrap;color:#fff;border:0;border-radius:10px;font:inherit;font-size:18px;font-weight:800;
+  padding:9px 20px;cursor:pointer;background:#6a983d;text-shadow:0 1px 0 rgba(0,0,0,.25);
+  box-shadow:0 3px 0 #436428;transition:background .12s}
+.klein:hover{background:#77a646}
+.klein:active{background:#5c8635;box-shadow:0 1px 0 #436428;transform:translateY(2px)}
+.klein:focus-visible{outline:3px solid #fff;outline-offset:2px}
+.klein.lime{background:#6a983d}
 .rij{background:var(--veld);width:100%;border-radius:20px;padding:12px;display:flex;gap:12px;
   box-shadow:inset 0 0 10px rgba(0,0,0,.35)}
 .rij .pion{width:96px;height:96px;background:var(--pion-bg);border-radius:14px;display:grid;
@@ -95,7 +99,7 @@ body.spel{background:var(--groen);--bord:max(300px,min(520px,calc(100vh - 150px)
 .chatvorm input{flex:1;min-width:0;background:var(--veld);border:0;border-radius:20px;padding:8px 14px;
   font:inherit;font-size:15px;color:#fff;box-shadow:inset 0 0 8px #0006}
 .chatvorm input::placeholder{color:var(--veld-tekst)}
-.chatvorm .klein{background:var(--lime);padding:6px 16px;font-size:15px}
+.chatvorm .klein{padding:6px 16px;font-size:15px}
 .bordkolom{width:100%;max-width:min(520px, calc(100vh - 180px));display:flex;flex-direction:column;align-items:stretch}
 .speler{background:#b37400;display:flex;justify-content:space-between;align-items:center;
   padding:6px 8px;font-size:12px;font-weight:600}
@@ -143,3 +147,79 @@ body.spel{background:var(--groen);--bord:max(300px,min(520px,calc(100vh - 150px)
   .zijpaneel{max-width:520px}.kolom{order:2}
   .zijpaneel h2{font-size:22px}.rood,.geel{font-size:18px;padding:10px 26px}
 }
+
+/* =============================================================================
+   INLOG- EN AANMELDPAGINA (body.auth) – responsive voor laptop en telefoon
+   ============================================================================= */
+body.auth{display:flex;flex-direction:column;min-height:100vh;min-height:100dvh}
+.auth .nav{justify-content:space-between;padding:10px clamp(12px,4vw,32px);min-height:64px}
+.auth .nav .logo{position:static;transform:none;height:34px;display:block}
+.auth .nav-links{display:flex;gap:10px}
+.auth .nav a.knop-nav{font-size:17px;padding:8px 18px}
+.auth main{flex:1;justify-content:center;padding:clamp(20px,5vh,56px) 16px}
+
+.auth-paneel{max-width:460px;padding:clamp(24px,5vw,40px);gap:16px;border-radius:24px;
+  box-shadow:0 18px 40px rgba(0,0,0,.35),0 2px 0 rgba(255,255,255,.06) inset;align-items:stretch}
+.auth-kop{text-align:center;display:flex;flex-direction:column;align-items:center;gap:6px;margin-bottom:4px}
+.auth-icoon{width:56px;height:56px;padding:10px;background:var(--pion-bg);border-radius:16px;
+  box-shadow:inset 0 0 10px #000a}
+.auth-kop h1{font-size:clamp(26px,6vw,32px);font-weight:700;margin-top:6px}
+.auth-kop p{font-size:15px;opacity:.8}
+
+.auth-veld{display:flex;flex-direction:column;gap:6px}
+.auth-veld>span{font-size:14px;font-weight:600;color:var(--veld-tekst);padding-left:18px}
+.auth .veld{height:54px;font-size:17px;padding:0 20px;border-radius:18px}
+.auth .veld:focus{outline:3px solid var(--lime);outline-offset:0}
+.ww-wrap{position:relative}
+.ww-wrap .veld{padding-right:76px}
+.ww-toon{position:absolute;right:8px;top:50%;transform:translateY(-50%);background:var(--olijf);
+  color:#fff;border:0;border-radius:12px;font-family:inherit;font-weight:600;font-size:13px;padding:8px 12px;cursor:pointer}
+.ww-toon:hover{background:var(--lime)}
+
+.auth .upload{min-height:0;padding:12px;gap:16px;align-items:center;border-radius:18px}
+.auth .upload .vak{width:72px;height:72px;border-radius:14px;flex:none}
+.auth .upload .vak img{width:40px}
+.upload-tekst{display:flex;flex-direction:column;gap:2px;padding:0!important}
+.upload-tekst strong{font-size:16px;font-weight:600;color:#fff}
+.upload-tekst small{font-size:13px;color:var(--veld-tekst)}
+.auth .upload:hover{outline:2px solid var(--olijf)}
+
+.auth-succes{background:#2e7d32;padding:10px 14px;border-radius:14px;font-size:14px;text-align:center}
+.auth-succes[hidden]{display:none}
+.auth .fout{text-align:center;font-size:14px;min-height:20px;margin:-4px 0}
+.auth .fout a{color:#ffd54a;font-weight:700}
+.auth-knop{width:100%;height:54px;padding:0 24px;font-size:19px;font-weight:600;border-radius:18px}
+.auth-knop:disabled{opacity:.6;cursor:wait;transform:none}
+.auth-wissel{font-size:14px;text-align:center;opacity:.9}
+.auth-wissel a{color:#ffd54a;font-weight:600}
+
+@media(max-width:700px){
+  .auth .nav{padding:8px 12px;min-height:56px}
+  .auth .nav .logo{height:26px}
+  .auth .nav-links{gap:6px}
+  .auth .nav a.knop-nav{font-size:14px;padding:7px 12px}
+  .auth main{justify-content:flex-start;padding:20px 12px 32px}
+  .auth-paneel{padding:24px 18px;border-radius:20px}
+  .auth .veld{height:52px;font-size:16px;padding:0 18px}
+  .auth .ww-wrap .veld{padding-right:72px}
+}
+
+/* Snel Spelen: 3 gelijke tijdknoppen die altijd binnen de kaart passen */
+.tijd-keuze{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;width:100%}
+.tijd-keuze .tijd-knop{min-width:0;width:100%;padding:10px 4px;font-size:17px;text-align:center}
+/* Kaarten krijgen wat extra ruimte onderaan voor de 3D-rand van de knoppen */
+.kaart{padding-bottom:18px}
+
+/* Profielfoto wijzigen */
+.profiel-foto{position:relative;width:170px;height:170px;border-radius:20px;overflow:hidden;cursor:pointer;
+  background:var(--pion-bg);display:grid;place-items:center;box-shadow:inset 0 0 10px #000a}
+.profiel-foto img{width:88px;height:auto}
+.profiel-foto img.foto{width:100%;height:100%;object-fit:cover}
+.profiel-foto-hover{position:absolute;inset:auto 0 0 0;padding:6px;background:rgba(0,0,0,.55);font-size:14px;
+  font-weight:600;opacity:0;transition:opacity .15s}
+.profiel-foto:hover .profiel-foto-hover,.profiel-foto:focus-within .profiel-foto-hover{opacity:1}
+.foto-knoppen{display:flex;gap:8px;flex-wrap:wrap;justify-content:center}
+.foto-knoppen .klein{font-size:15px;padding:7px 14px}
+.foto-knoppen .foto-weg{background:#8a3a2a;box-shadow:0 3px 0 #5a2219}
+.foto-knoppen .foto-weg:hover{background:#a24634}
+@media(hover:none){.profiel-foto-hover{opacity:1}}

@@ -15,6 +15,7 @@ const path = require('path');
 const { WebSocketServer, WebSocket } = require('ws');
 const { Chess } = require('chess.js');
 const mysql = require('mysql2/promise');
+const crypto = require('crypto');
 
 // -----------------------------------------------------------------------------
 // STAP 1: Webserver opzetten met Express
@@ -23,7 +24,7 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 
 // Middleware om JSON data in POST-verzoeken (inloggen/registreren) te kunnen lezen
-app.use(express.json());
+app.use(express.json({ limit: '1mb' })); // ruimte voor een (verkleinde) profielfoto
 app.use(express.urlencoded({ extended: true }));
 
 // Serveer alle bestanden in deze map (zoals index.html, chess.html, style.css, etc.)
@@ -37,34 +38,88 @@ app.get('/', (req, res) => {
 // -----------------------------------------------------------------------------
 // STAP 2: MySQL Database Verbinding (XAMPP schaak_db)
 // -----------------------------------------------------------------------------
-const dbConfig = {
-  host: process.env.DB_HOST || 'localhost',
-  user: process.env.DB_USER || 'root',
-  password: process.env.DB_PASSWORD || '',
-  database: process.env.DB_NAME || 'schaak_db',
-  port: process.env.DB_PORT || 3306
-};
+// Lokaal (XAMPP): standaardwaarden hieronder.
+// Online (Render + Aiven): zet DATABASE_URL, bijv.
+//   mysql://avnadmin:wachtwoord@host.aivencloud.com:12345/defaultdb?ssl-mode=REQUIRED
+// of de losse variabelen DB_HOST, DB_USER, DB_PASSWORD, DB_NAME, DB_PORT (+ DB_SSL=true).
+function maakDbConfig() {
+  if (process.env.DATABASE_URL) {
+    const url = new URL(process.env.DATABASE_URL);
+    const sslMode = (url.searchParams.get('ssl-mode') || url.searchParams.get('sslmode') || '').toUpperCase();
+    return {
+      host: url.hostname,
+      user: decodeURIComponent(url.username),
+      password: decodeURIComponent(url.password),
+      database: decodeURIComponent(url.pathname.replace(/^\//, '')) || 'defaultdb',
+      port: Number(url.port) || 3306,
+      ssl: sslMode && sslMode !== 'DISABLED' ? maakSsl() : undefined
+    };
+  }
+  return {
+    host: process.env.DB_HOST || 'localhost',
+    user: process.env.DB_USER || 'root',
+    password: process.env.DB_PASSWORD || '',
+    database: process.env.DB_NAME || 'schaak_db',
+    port: Number(process.env.DB_PORT) || 3306,
+    ssl: process.env.DB_SSL === 'true' ? maakSsl() : undefined
+  };
+}
+
+// SSL voor online databases. Met DB_CA_CERT (het CA-certificaat van Aiven) wordt
+// het certificaat volledig gecontroleerd; zonder is de verbinding wel versleuteld.
+function maakSsl() {
+  return process.env.DB_CA_CERT
+    ? { ca: process.env.DB_CA_CERT.replace(/\\n/g, '\n') }
+    : { rejectUnauthorized: false };
+}
+
+const dbConfig = maakDbConfig();
 
 let db = null;
 
-// Initialiseer de database automatisch bij het starten van de server
-async function initDatabase() {
+// Initialiseer of haal de database op (met automatische herverbinding)
+async function getDatabase() {
+  if (db) {
+    try {
+      await db.query('SELECT 1');
+      return db;
+    } catch (e) {
+      console.warn('⚠️ MySQL verbinding verbroken, probeert opnieuw te verbinden...');
+      db = null;
+    }
+  }
+
   try {
-    // 1. Maak eerst verbinding met MySQL server om database aan te maken indien nodig
-    const rootConn = await mysql.createConnection({
-      host: dbConfig.host,
-      user: dbConfig.user,
-      password: dbConfig.password,
-      port: dbConfig.port
-    });
+    // Database aanmaken als die nog niet bestaat. Online mag dat soms niet
+    // (de database bestaat daar al), dus een fout hier is geen probleem.
+    try {
+      const rootConn = await mysql.createConnection({
+        host: dbConfig.host,
+        user: dbConfig.user,
+        password: dbConfig.password,
+        port: dbConfig.port,
+        ssl: dbConfig.ssl
+      });
+      try {
+        await rootConn.query(`CREATE DATABASE IF NOT EXISTS \`${dbConfig.database}\` CHARACTER SET utf8mb4;`);
+      } finally {
+        await rootConn.end();
+      }
+    } catch (e) {
+      if (e.code === 'ECONNREFUSED' || e.code === 'ER_ACCESS_DENIED_ERROR' || e.code === 'ENOTFOUND') throw e;
+      console.warn('ℹ️ Database aanmaken overgeslagen:', e.message);
+    }
 
-    await rootConn.query(`CREATE DATABASE IF NOT EXISTS \`${dbConfig.database}\` CHARACTER SET utf8mb4;`);
-    await rootConn.end();
-
-    // 2. Verbind met de database zelf
     db = mysql.createPool(dbConfig);
 
-    // 3. Maak de gebruikers-tabel aan als die nog niet bestaat
+    // Elke query krijgt een tijdslimiet van 10 seconden, zodat een vastgelopen
+    // MySQL niet de hele website laat hangen maar een duidelijke foutmelding geeft.
+    const origineleQuery = db.query.bind(db);
+    db.query = (sql, waarden) => origineleQuery(
+      typeof sql === 'string' ? { sql, timeout: 10000 } : { timeout: 10000, ...sql },
+      waarden
+    );
+
     await db.query(`
       CREATE TABLE IF NOT EXISTS \`gebruikers\` (
         \`id\` INT AUTO_INCREMENT PRIMARY KEY,
@@ -74,41 +129,144 @@ async function initDatabase() {
         \`gewonnen\` INT DEFAULT 0,
         \`verloren\` INT DEFAULT 0,
         \`remise\` INT DEFAULT 0,
+        \`foto\` MEDIUMTEXT NULL,
         \`aangemaakt_op\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
     `);
 
+    // Bestaande tabellen (van vóór de profielfoto) krijgen alsnog een foto-kolom
+    try {
+      await db.query('ALTER TABLE `gebruikers` ADD COLUMN `foto` MEDIUMTEXT NULL AFTER `remise`');
+      console.log('🖼️ Kolom `foto` toegevoegd aan tabel `gebruikers`');
+    } catch (e) {
+      if (e.code !== 'ER_DUP_FIELDNAME') throw e; // kolom bestaat al = prima
+    }
+
     console.log('✅ MySQL Database verbonden & tabel `gebruikers` is klaar!');
+    return db;
   } catch (err) {
+    db = null;
     console.warn('⚠️ MySQL verbinding mislukt (is MySQL gestart in XAMPP?):', err.message);
-    console.warn('⚠️ Server draait door met lokale opslag fallback.');
+    return null;
   }
 }
-initDatabase();
+getDatabase();
 
 // -----------------------------------------------------------------------------
 // STAP 3: Inloggen & Registreren API Endpoints
 // -----------------------------------------------------------------------------
 
-// REGISTREREN (Nieuw account aanmaken in MySQL)
-app.post('/api/registreren', async (req, res) => {
-  const { gebruikersnaam, wachtwoord } = req.body;
+function wachtwoordHasher(wachtwoord) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(wachtwoord, salt, 64).toString('hex');
+  return `scrypt:${salt}:${hash}`;
+}
 
-  if (!gebruikersnaam || !wachtwoord) {
-    return res.status(400).json({ success: false, fout: 'Vul een gebruikersnaam en wachtwoord in.' });
+function wachtwoordControle(wachtwoord, opgeslagenWachtwoord) {
+  if (!opgeslagenWachtwoord) return false;
+
+  if (!opgeslagenWachtwoord.startsWith('scrypt:')) {
+    // Ondersteun bestaande accounts met een oud, ongehasht wachtwoord.
+    const invoerBuffer = Buffer.from(wachtwoord);
+    const opslagBuffer = Buffer.from(opgeslagenWachtwoord);
+    return invoerBuffer.length === opslagBuffer.length &&
+      crypto.timingSafeEqual(invoerBuffer, opslagBuffer);
   }
 
-  // Als MySQL niet verbonden is, fallback zodat het altijd werkt
-  if (!db) {
-    return res.json({
-      success: true,
-      gebruiker: { naam: gebruikersnaam, elo: 1200, gewonnen: 0, verloren: 0, remise: 0 }
+  const delen = opgeslagenWachtwoord.split(':');
+  if (delen.length !== 3) return false;
+
+  const [, salt, opgeslagenHash] = delen;
+  const teControlerenHash = crypto.scryptSync(wachtwoord, salt, 64);
+  const opgeslagenHashBuffer = Buffer.from(opgeslagenHash, 'hex');
+  return teControlerenHash.length === opgeslagenHashBuffer.length &&
+    crypto.timingSafeEqual(teControlerenHash, opgeslagenHashBuffer);
+}
+
+// Inlog-token: bewijst dat een verzoek echt van de ingelogde gebruiker komt.
+// Het geheim staat in SESSIE_GEHEIM (Render) of in het bestand .sessie-geheim (lokaal).
+const fs = require('fs');
+function laadSessieGeheim() {
+  if (process.env.SESSIE_GEHEIM) return process.env.SESSIE_GEHEIM;
+  const bestand = path.join(__dirname, '.sessie-geheim');
+  try {
+    return fs.readFileSync(bestand, 'utf8').trim();
+  } catch (e) {
+    const nieuw = crypto.randomBytes(32).toString('hex');
+    try { fs.writeFileSync(bestand, nieuw); } catch (_) { /* alleen in geheugen */ }
+    return nieuw;
+  }
+}
+const SESSIE_GEHEIM = laadSessieGeheim();
+
+function maakToken(gebruikerId) {
+  const handtekening = crypto.createHmac('sha256', SESSIE_GEHEIM).update(String(gebruikerId)).digest('hex');
+  return `${gebruikerId}.${handtekening}`;
+}
+
+// Geeft het gebruikers-id terug als het token klopt, anders null
+function controleerToken(token) {
+  if (typeof token !== 'string') return null;
+  const [id, handtekening] = token.split('.');
+  if (!/^\d+$/.test(id || '') || !handtekening) return null;
+  const verwacht = Buffer.from(maakToken(id).split('.')[1]);
+  const gekregen = Buffer.from(handtekening);
+  return verwacht.length === gekregen.length && crypto.timingSafeEqual(verwacht, gekregen)
+    ? Number(id)
+    : null;
+}
+
+// Alleen een afbeelding als data-URL accepteren (max. ~700 KB), anders geen foto
+function geldigeFoto(foto) {
+  return typeof foto === 'string' &&
+    foto.length <= 700000 &&
+    /^data:image\/(png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(foto)
+    ? foto
+    : null;
+}
+
+function geldigeGebruikersnaam(naam) {
+  return typeof naam === 'string' &&
+    naam.trim().length >= 3 &&
+    naam.trim().length <= 50;
+}
+
+// REGISTREREN (Nieuw account aanmaken in MySQL)
+app.post('/api/registreren', async (req, res) => {
+  const gebruikersnaam = typeof req.body.gebruikersnaam === 'string'
+    ? req.body.gebruikersnaam.trim()
+    : '';
+  const wachtwoord = typeof req.body.wachtwoord === 'string'
+    ? req.body.wachtwoord
+    : '';
+  const foto = geldigeFoto(req.body.foto);
+
+  if (!geldigeGebruikersnaam(gebruikersnaam)) {
+    return res.status(400).json({
+      success: false,
+      fout: 'Kies een gebruikersnaam van minimaal 3 en maximaal 50 tekens.'
+    });
+  }
+
+  if (wachtwoord.length < 3 || wachtwoord.length > 255) {
+    return res.status(400).json({
+      success: false,
+      fout: 'Kies een wachtwoord van minimaal 3 tekens.'
+    });
+  }
+
+  const database = await getDatabase();
+  if (!database) {
+    return res.status(503).json({
+      success: false,
+      code: 'MYSQL_OFFLINE',
+      fout: 'Kan geen verbinding maken met MySQL. Start MySQL in het XAMPP Control Panel!'
     });
   }
 
   try {
     // Controleer of de gebruikersnaam al bestaat
-    const [bestaand] = await db.query(
+    const [bestaand] = await database.query(
       'SELECT id FROM gebruikers WHERE gebruikersnaam = ?',
       [gebruikersnaam]
     );
@@ -118,9 +276,9 @@ app.post('/api/registreren', async (req, res) => {
     }
 
     // Voeg nieuwe gebruiker toe aan MySQL database
-    const [result] = await db.query(
-      'INSERT INTO gebruikers (gebruikersnaam, wachtwoord, elo) VALUES (?, ?, 1200)',
-      [gebruikersnaam, wachtwoord]
+    const [result] = await database.query(
+      'INSERT INTO gebruikers (gebruikersnaam, wachtwoord, elo, foto) VALUES (?, ?, 1200, ?)',
+      [gebruikersnaam, wachtwoordHasher(wachtwoord), foto]
     );
 
     console.log(`👤 Nieuwe gebruiker geregistreerd in MySQL: ${gebruikersnaam}`);
@@ -132,34 +290,54 @@ app.post('/api/registreren', async (req, res) => {
         elo: 1200,
         gewonnen: 0,
         verloren: 0,
-        remise: 0
+        remise: 0,
+        foto: foto
       }
     });
   } catch (err) {
     console.error('MySQL Registratiefout:', err);
-    return res.status(500).json({ success: false, fout: 'Database fout bij registreren.' });
+    db = null;
+    if (err.code === 'ER_DUP_ENTRY') {
+      return res.status(400).json({
+        success: false,
+        fout: 'Deze gebruikersnaam is al in gebruik!'
+      });
+    }
+    return res.status(500).json({
+      success: false,
+      fout: err.code === 'ECONNREFUSED'
+        ? 'MySQL is offline. Start MySQL in het XAMPP Control Panel!'
+        : err.code === 'PROTOCOL_SEQUENCE_TIMEOUT' ? 'MySQL reageert niet. Herstart MySQL in het XAMPP Control Panel.' : 'Database fout bij registreren.'
+    });
   }
 });
 
 // INLOGGEN (Account controleren in MySQL)
 app.post('/api/inloggen', async (req, res) => {
-  const { gebruikersnaam, wachtwoord } = req.body;
+  const gebruikersnaam = typeof req.body.gebruikersnaam === 'string'
+    ? req.body.gebruikersnaam.trim()
+    : '';
+  const wachtwoord = typeof req.body.wachtwoord === 'string'
+    ? req.body.wachtwoord
+    : '';
 
   if (!gebruikersnaam || !wachtwoord) {
     return res.status(400).json({ success: false, fout: 'Vul alle velden in.' });
   }
 
-  if (!db) {
-    return res.json({
-      success: true,
-      gebruiker: { naam: gebruikersnaam, elo: 1200, gewonnen: 0, verloren: 0, remise: 0 }
+  const database = await getDatabase();
+  if (!database) {
+    return res.status(503).json({
+      success: false,
+      code: 'MYSQL_OFFLINE',
+      fout: 'Kan geen verbinding maken met MySQL. Start MySQL in het XAMPP Control Panel!'
     });
   }
 
   try {
     // Zoek de gebruiker op in de MySQL database
-    const [rijen] = await db.query(
-      'SELECT id, gebruikersnaam, wachtwoord, elo, gewonnen, verloren, remise FROM gebruikers WHERE gebruikersnaam = ?',
+    const [rijen] = await database.query(
+      'SELECT id, gebruikersnaam, wachtwoord, elo, gewonnen, verloren, remise, foto FROM gebruikers WHERE gebruikersnaam = ?',
       [gebruikersnaam]
     );
 
@@ -173,7 +351,7 @@ app.post('/api/inloggen', async (req, res) => {
     }
 
     // 2. Controleer of het wachtwoord klopt
-    if (rijen[0].wachtwoord !== wachtwoord) {
+    if (!wachtwoordControle(wachtwoord, rijen[0].wachtwoord)) {
       return res.status(401).json({
         success: false,
         code: 'FOUT_WACHTWOORD',
@@ -182,6 +360,12 @@ app.post('/api/inloggen', async (req, res) => {
     }
 
     const g = rijen[0];
+    if (!g.wachtwoord.startsWith('scrypt:')) {
+      await database.query(
+        'UPDATE gebruikers SET wachtwoord = ? WHERE id = ?',
+        [wachtwoordHasher(wachtwoord), g.id]
+      );
+    }
     console.log(`🔑 Gebruiker succesvol ingelogd via MySQL: ${g.gebruikersnaam}`);
     return res.json({
       success: true,
@@ -191,12 +375,60 @@ app.post('/api/inloggen', async (req, res) => {
         elo: g.elo,
         gewonnen: g.gewonnen,
         verloren: g.verloren,
-        remise: g.remise
+        remise: g.remise,
+        foto: g.foto || null,
+        token: maakToken(g.id)
       }
     });
   } catch (err) {
     console.error('MySQL Inlogfout:', err);
-    return res.status(500).json({ success: false, fout: 'Database fout bij inloggen.' });
+    db = null;
+    return res.status(500).json({
+      success: false,
+      fout: err.code === 'ECONNREFUSED'
+        ? 'MySQL is offline. Start MySQL in het XAMPP Control Panel!'
+        : err.code === 'PROTOCOL_SEQUENCE_TIMEOUT' ? 'MySQL reageert niet. Herstart MySQL in het XAMPP Control Panel.' : 'Database fout bij inloggen.'
+    });
+  }
+});
+
+// PROFIELFOTO WIJZIGEN OF VERWIJDEREN (alleen voor de ingelogde gebruiker zelf)
+app.post('/api/profielfoto', async (req, res) => {
+  const gebruikerId = controleerToken(req.body.token);
+  if (!gebruikerId) {
+    return res.status(401).json({
+      success: false,
+      code: 'NIET_INGELOGD',
+      fout: 'Je sessie is verlopen. Log opnieuw in om je foto te wijzigen.'
+    });
+  }
+
+  // foto: null = verwijderen, anders moet het een geldige afbeelding zijn
+  const verwijderen = req.body.foto === null;
+  const foto = verwijderen ? null : geldigeFoto(req.body.foto);
+  if (!verwijderen && !foto) {
+    return res.status(400).json({ success: false, fout: 'Ongeldige of te grote afbeelding.' });
+  }
+
+  const database = await getDatabase();
+  if (!database) {
+    return res.status(503).json({
+      success: false,
+      code: 'MYSQL_OFFLINE',
+      fout: 'Kan geen verbinding maken met MySQL. Start MySQL in het XAMPP Control Panel!'
+    });
+  }
+
+  try {
+    const [result] = await database.query('UPDATE gebruikers SET foto = ? WHERE id = ?', [foto, gebruikerId]);
+    if (result.affectedRows === 0) {
+      return res.status(404).json({ success: false, fout: 'Account niet gevonden.' });
+    }
+    console.log(`🖼️ Profielfoto ${verwijderen ? 'verwijderd' : 'gewijzigd'} voor gebruiker #${gebruikerId}`);
+    return res.json({ success: true, foto });
+  } catch (err) {
+    console.error('MySQL Fotofout:', err);
+    return res.status(500).json({ success: false, fout: err.code === 'PROTOCOL_SEQUENCE_TIMEOUT' ? 'MySQL reageert niet. Herstart MySQL in het XAMPP Control Panel.' : 'Database fout bij opslaan van de foto.' });
   }
 });
 
@@ -235,14 +467,15 @@ function stuurNaarKamer(kamer, data) {
 
 // Update uitslag in MySQL database
 async function updateSpelStatistieken(winnaarNaam, verliezerNaam, isRemise) {
-  if (!db) return;
+  const database = await getDatabase();
+  if (!database) return;
   try {
     if (isRemise) {
-      if (winnaarNaam) await db.query('UPDATE gebruikers SET remise = remise + 1 WHERE gebruikersnaam = ?', [winnaarNaam]);
-      if (verliezerNaam) await db.query('UPDATE gebruikers SET remise = remise + 1 WHERE gebruikersnaam = ?', [verliezerNaam]);
+      if (winnaarNaam) await database.query('UPDATE gebruikers SET remise = remise + 1 WHERE gebruikersnaam = ?', [winnaarNaam]);
+      if (verliezerNaam) await database.query('UPDATE gebruikers SET remise = remise + 1 WHERE gebruikersnaam = ?', [verliezerNaam]);
     } else {
-      if (winnaarNaam) await db.query('UPDATE gebruikers SET gewonnen = gewonnen + 1, elo = elo + 10 WHERE gebruikersnaam = ?', [winnaarNaam]);
-      if (verliezerNaam) await db.query('UPDATE gebruikers SET verloren = verloren + 1, elo = GREATEST(100, elo - 10) WHERE gebruikersnaam = ?', [verliezerNaam]);
+      if (winnaarNaam) await database.query('UPDATE gebruikers SET gewonnen = gewonnen + 1, elo = elo + 10 WHERE gebruikersnaam = ?', [winnaarNaam]);
+      if (verliezerNaam) await database.query('UPDATE gebruikers SET verloren = verloren + 1, elo = GREATEST(100, elo - 10) WHERE gebruikersnaam = ?', [verliezerNaam]);
     }
   } catch (e) {
     console.error('Fout bij bijwerken statistieken in MySQL:', e);

@@ -4,6 +4,33 @@
 const $ = s => document.querySelector(s);
 const LS = localStorage;
 
+// -----------------------------------------------------------------------------
+// STAP 0: Altijd via de Node-server (poort 3000) werken
+// -----------------------------------------------------------------------------
+// Inloggen, registreren en WebSockets bestaan alleen in server.js.
+// Open je de site via XAMPP Apache (http://localhost/schaak/...) of als bestand,
+// dan sturen we je automatisch door naar http://localhost:3000.
+const NODE_POORT = '3000';
+const isLokaal = ['localhost', '127.0.0.1', ''].includes(location.hostname);
+if (isLokaal && (location.protocol === 'file:' || location.port !== NODE_POORT)) {
+  const pagina = location.pathname.split('/').pop() || 'index.html';
+  location.replace(`http://localhost:${NODE_POORT}/${pagina}${location.search}${location.hash}`);
+}
+
+// Veilig JSON ophalen van de server (geeft duidelijke fout als de server geen JSON terugstuurt)
+async function postJson(url, body) {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  });
+  try {
+    return await res.json();
+  } catch (e) {
+    return { success: false, fout: 'De server gaf geen geldig antwoord. Draait "npm start" (node server.js)?' };
+  }
+}
+
 // Hulpfunctie om melding toasts onderaan te tonen
 const melding = t => {
   const m = $('#melding');
@@ -47,21 +74,52 @@ $('#uitloggen')?.addEventListener('click', e => {
   location.href = 'index.html';
 });
 
-// Aanmelden: foto-voorbeeld
+// Wachtwoord tonen / verbergen (inlog- en aanmeldpagina)
+document.querySelectorAll('[data-toon]').forEach(knop => {
+  knop.addEventListener('click', () => {
+    const veld = document.getElementById(knop.dataset.toon);
+    if (!veld) return;
+    const verborgen = veld.type === 'password';
+    veld.type = verborgen ? 'text' : 'password';
+    knop.textContent = verborgen ? 'Verberg' : 'Toon';
+    knop.setAttribute('aria-label', verborgen ? 'Wachtwoord verbergen' : 'Wachtwoord tonen');
+  });
+});
+
+// Aanmelden: foto kiezen, verkleinen tot max. 256x256 en voorbeeld tonen
+// (verkleinen houdt de foto klein genoeg om in de database op te slaan)
 let fotoData = null;
-$('#foto')?.addEventListener('change', e => {
+function verkleinFoto(bestand, max = 256) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(bestand);
+    const img = new Image();
+    img.onload = () => {
+      const schaal = Math.min(1, max / Math.max(img.width, img.height));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.round(img.width * schaal);
+      canvas.height = Math.round(img.height * schaal);
+      canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+      URL.revokeObjectURL(url);
+      resolve(canvas.toDataURL('image/jpeg', 0.85));
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('Ongeldige afbeelding')); };
+    img.src = url;
+  });
+}
+$('#foto')?.addEventListener('change', async e => {
   const f = e.target.files[0];
   if (!f) return;
-  const r = new FileReader();
-  r.onload = () => {
-    fotoData = r.result;
+  try {
+    fotoData = await verkleinFoto(f);
     const i = $('#voorbeeld');
     if (i) {
       i.src = fotoData;
       i.className = 'foto';
     }
-  };
-  r.readAsDataURL(f);
+  } catch (err) {
+    fotoData = null;
+    melding('Deze afbeelding kan niet gelezen worden');
+  }
 });
 
 // -----------------------------------------------------------------------------
@@ -70,19 +128,16 @@ $('#foto')?.addEventListener('change', e => {
 $('#aanmeldForm')?.addEventListener('submit', async e => {
   e.preventDefault();
   const d = new FormData(e.target);
-  const gebruikersnaam = (d.get('gebruiker') || '').trim();
-  const wachtwoord = d.get('wachtwoord');
+  const gebruikersnaam = String(d.get('gebruiker') || '').trim();
+  const wachtwoord = String(d.get('wachtwoord') || '');
   const foutEl = $('#fout');
+  const knop = e.target.querySelector('button[type="submit"]');
   if (foutEl) foutEl.textContent = '';
+  if (knop) knop.disabled = true;
 
   try {
     // Stuur gegevens naar backend om op te slaan in MySQL
-    const res = await fetch('/api/registreren', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ gebruikersnaam, wachtwoord })
-    });
-    const data = await res.json();
+    const data = await postJson('/api/registreren', { gebruikersnaam, wachtwoord, foto: fotoData });
 
     if (!data.success) {
       if (foutEl) foutEl.textContent = data.fout || 'Fout bij registreren.';
@@ -97,7 +152,9 @@ $('#aanmeldForm')?.addEventListener('submit', async e => {
     location.href = 'login.html?aangemeld=1';
   } catch (err) {
     console.error('Fout bij registreren:', err);
-    if (foutEl) foutEl.textContent = 'Kon geen verbinding maken met de server.';
+    if (foutEl) foutEl.textContent = `Kon de server niet bereiken (${location.host}). Draait "npm start"? Ververs daarna de pagina. [${err.message}]`;
+  } finally {
+    if (knop) knop.disabled = false;
   }
 });
 
@@ -107,19 +164,16 @@ $('#aanmeldForm')?.addEventListener('submit', async e => {
 $('#loginForm')?.addEventListener('submit', async e => {
   e.preventDefault();
   const d = new FormData(e.target);
-  const gebruikersnaam = (d.get('gebruiker') || '').trim();
-  const wachtwoord = d.get('wachtwoord');
+  const gebruikersnaam = String(d.get('gebruiker') || '').trim();
+  const wachtwoord = String(d.get('wachtwoord') || '');
   const foutEl = $('#fout');
+  const knop = e.target.querySelector('button[type="submit"]');
   if (foutEl) foutEl.textContent = '';
+  if (knop) knop.disabled = true;
 
   try {
     // Controleer inloggegevens in de MySQL database via de server
-    const res = await fetch('/api/inloggen', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ gebruikersnaam, wachtwoord })
-    });
-    const data = await res.json();
+    const data = await postJson('/api/inloggen', { gebruikersnaam, wachtwoord });
 
     if (!data.success) {
       if (foutEl) {
@@ -133,16 +187,16 @@ $('#loginForm')?.addEventListener('submit', async e => {
     }
 
     // Succesvol ingelogd via MySQL! Bewaar de ingelogde sessie in localStorage
-    LS.setItem('gebruiker', JSON.stringify({
-      ...data.gebruiker,
-      foto: fotoData
-    }));
+    // (de profielfoto komt mee uit de database)
+    LS.setItem('gebruiker', JSON.stringify(data.gebruiker));
 
     // Ga door naar de speelpagina
     location.href = 'spelen.html';
   } catch (err) {
     console.error('Fout bij inloggen:', err);
-    if (foutEl) foutEl.textContent = 'Kon geen verbinding maken met de server.';
+    if (foutEl) foutEl.textContent = `Kon de server niet bereiken (${location.host}). Draait "npm start"? Ververs daarna de pagina. [${err.message}]`;
+  } finally {
+    if (knop) knop.disabled = false;
   }
 });
 
@@ -244,13 +298,59 @@ function vulProfiel() {
   const pNaam = $('#pNaam');
   const pElo = $('#pElo');
   const pFoto = $('#pFoto');
+  const pGewonnen = $('#pGewonnen');
   if (pNaam) pNaam.textContent = g.naam;
   if (pElo) pElo.textContent = g.elo || 1200;
-  if (g.foto && pFoto) {
-    pFoto.src = g.foto;
-    pFoto.className = 'foto';
-    pFoto.style.cssText = 'width:100%;height:100%;object-fit:cover';
-  }
+  if (pGewonnen) pGewonnen.textContent = g.gewonnen || 0;
+
+  // Foto tonen (of de standaard pion als er geen foto is)
+  const toonFoto = foto => {
+    if (pFoto) {
+      pFoto.src = foto || 'img/pion.png';
+      pFoto.classList.toggle('foto', !!foto);
+    }
+    const weg = $('#fotoVerwijderKnop');
+    if (weg) weg.hidden = !foto;
+  };
+  toonFoto(g.foto);
+
+  // Nieuwe foto opslaan in de database en in de lokale sessie
+  const slaFotoOp = async foto => {
+    const huidig = gebruiker();
+    if (!huidig?.token) {
+      melding('Log opnieuw in om je foto te wijzigen');
+      setTimeout(() => location.href = 'login.html', 1500);
+      return;
+    }
+    try {
+      const data = await postJson('/api/profielfoto', { token: huidig.token, foto });
+      if (!data.success) {
+        melding(data.fout || 'Foto opslaan mislukt');
+        if (data.code === 'NIET_INGELOGD') setTimeout(() => location.href = 'login.html', 1500);
+        return;
+      }
+      LS.setItem('gebruiker', JSON.stringify({ ...huidig, foto: data.foto }));
+      toonFoto(data.foto);
+      melding(data.foto ? 'Profielfoto opgeslagen ✅' : 'Profielfoto verwijderd');
+    } catch (err) {
+      melding('Kon geen verbinding maken met de server');
+    }
+  };
+
+  $('#fotoWijzigKnop')?.addEventListener('click', () => $('#fotoWijzig')?.click());
+  $('#fotoWijzig')?.addEventListener('change', async e => {
+    const f = e.target.files[0];
+    e.target.value = ''; // zelfde bestand later opnieuw kunnen kiezen
+    if (!f) return;
+    try {
+      await slaFotoOp(await verkleinFoto(f));
+    } catch (err) {
+      melding('Deze afbeelding kan niet gelezen worden');
+    }
+  });
+  $('#fotoVerwijderKnop')?.addEventListener('click', () => {
+    if (confirm('Weet je zeker dat je je profielfoto wilt verwijderen?')) slaFotoOp(null);
+  });
 }
 
 if ('serviceWorker' in navigator) {
