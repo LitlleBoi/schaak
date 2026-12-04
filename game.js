@@ -22,6 +22,8 @@ const params = new URLSearchParams(window.location.search);
 const gekozenTijd = parseInt(params.get('tijd'), 10) || 10;
 // Haal eventuele kamercode op (bijv. chess.html?kamer=A1B2C3)
 const gekozenKamer = (params.get('kamer') || '').toUpperCase();
+// Naam van de vriend die je hebt uitgedaagd (bijv. chess.html?kamer=A1B2C3&vriend=Piet)
+const uitgedaagdeVriend = (params.get('vriend') || '').replace(/[&<>"']/g, '');
 
 // Haal de ingelogde speler op (je MOET eerst ingelogd zijn!)
 let spelerInfo = null;
@@ -131,13 +133,24 @@ ws.onmessage = (event) => {
 
   // 1. Wachten op een tegenstander
   if (bericht.type === 'wachtenOpTegenstander' || bericht.type === 'kamerAangemaakt') {
-    toonWachtScherm(bericht.tekst, bericht.kamerId);
+    const tekst = uitgedaagdeVriend && bericht.type === 'kamerAangemaakt'
+      ? `⚔️ Uitnodiging gestuurd naar <b>${uitgedaagdeVriend}</b>. Wachten tot je vriend accepteert...`
+      : bericht.tekst;
+    toonWachtScherm(tekst, bericht.kamerId);
+  }
+
+  // Je vriend heeft je uitnodiging geweigerd
+  else if (bericht.type === 'uitnodigingGeweigerd') {
+    toonWachtScherm(`❌ ${bericht.tekst.replace(/[&<>"']/g, '')}<br>Je kunt de link nog steeds naar iemand anders sturen.`, actieveKamerId || gekozenKamer);
+    toonMelding(bericht.tekst);
   }
 
   // 2. Het spel start! (Server heeft tegenstander gematcht en kleuren willekeurig gekozen)
   else if (bericht.type === 'spelGestart') {
     verbergWachtScherm();
     mijnKleur = bericht.jouwKleur; // 'wit' of 'zwart'
+    laatsteEloUpdate = null;
+    if (bericht.jouwElo != null) bewaarMijnElo(bericht.jouwElo);
     actieveKamerId = bericht.kamerId;
     spelBezig = true;
 
@@ -195,6 +208,16 @@ ws.onmessage = (event) => {
     spelBezig = false;
     tekenSchaakbord();
     toonEindScherm(bericht.tekst, bericht.winnaar);
+  }
+
+  // 5b. Nieuwe ELO na de partij (komt vlak na het einde binnen)
+  else if (bericht.type === 'eloUpdate') {
+    laatsteEloUpdate = bericht;
+    if (bericht.nieuw != null) bewaarMijnElo(bericht.nieuw);
+    const eloBoven = document.getElementById('eloBoven');
+    if (eloBoven && bericht.tegenstanderElo != null) eloBoven.textContent = `(${bericht.tegenstanderElo})`;
+    const regel = document.getElementById('eloRegel');
+    if (regel) regel.innerHTML = eloRegelHtml();
   }
 
   // 6. Chatbericht ontvangen
@@ -374,6 +397,27 @@ function updateKlokWeergave(elementId, secondenTotaal) {
 // -----------------------------------------------------------------------------
 // STAP 8: Spelersinfo en Zetgeschiedenis bijwerken
 // -----------------------------------------------------------------------------
+// Eigen ELO bijwerken: in de spelersbalk en in de opgeslagen sessie (voor profiel e.d.)
+let laatsteEloUpdate = null;
+function bewaarMijnElo(elo) {
+  spelerInfo.elo = elo;
+  try {
+    const opgeslagen = JSON.parse(localStorage.getItem('gebruiker')) || {};
+    localStorage.setItem('gebruiker', JSON.stringify({ ...opgeslagen, elo }));
+  } catch (e) { /* niet erg */ }
+  const eloOnder = document.getElementById('eloOnder');
+  if (eloOnder) eloOnder.textContent = `(${elo})`;
+}
+
+// Tekst voor het eindscherm, bijv. "ELO: 1200 → 1216 (+16)"
+function eloRegelHtml() {
+  const u = laatsteEloUpdate;
+  if (!u || u.nieuw == null) return '<span style="opacity:0.8">ELO wordt bijgewerkt…</span>';
+  const kleur = u.punten > 0 ? '#7CFC00' : u.punten < 0 ? '#ff7b7b' : '#ddd';
+  const teken = u.punten > 0 ? '+' : u.punten < 0 ? '−' : '±';
+  return `ELO: ${u.oud} → <b>${u.nieuw}</b> <b style="color:${kleur}">(${teken}${Math.abs(u.punten)})</b>`;
+}
+
 function updateSpelerBalken(data) {
   const naamOnder = document.getElementById('naamOnder');
   const eloOnder = document.getElementById('eloOnder');
@@ -603,13 +647,19 @@ function toonEindScherm(tekst, winnaar) {
     <div class="overlay-kaart">
       <div style="font-size:52px; margin-bottom:8px">${icoon}</div>
       <h2 style="font-size:26px; margin-bottom:10px">${titel}</h2>
-      <p style="font-size:16px; margin-bottom:20px; line-height:1.4">${tekst}</p>
+      <p style="font-size:16px; margin-bottom:12px; line-height:1.4">${tekst}</p>
+      <p id="eloRegel" style="font-size:18px; margin-bottom:20px;">${eloRegelHtml()}</p>
       <div style="display:flex; gap:12px; justify-content:center;">
         <a href="spelen.html" class="knop" style="font-size:18px; padding:10px 22px; text-decoration:none;">Nieuw Spel</a>
       </div>
     </div>
   `;
   overlay.style.display = 'flex';
+  // Komt er geen ELO-update (bijv. database offline), haal de wachttekst dan weg
+  setTimeout(() => {
+    const regel = document.getElementById('eloRegel');
+    if (regel && !laatsteEloUpdate) regel.textContent = '';
+  }, 6000);
 }
 
 function toonMelding(tekst) {

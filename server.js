@@ -568,6 +568,35 @@ app.post('/api/profielfoto', async (req, res) => {
   }
 });
 
+// MIJN GEGEVENS: actuele ELO en statistieken van de ingelogde gebruiker
+app.post('/api/ik', async (req, res) => {
+  const gebruikerId = controleerToken(req.body.token);
+  if (!gebruikerId) {
+    return res.status(401).json({ success: false, code: 'NIET_INGELOGD', fout: 'Log opnieuw in.' });
+  }
+  const database = await getDatabase();
+  if (!database) {
+    return res.status(503).json({ success: false, code: 'MYSQL_OFFLINE', fout: dbOfflineTekst() });
+  }
+  try {
+    const [rijen] = await database.query(
+      'SELECT gebruikersnaam, elo, gewonnen, verloren, remise FROM gebruikers WHERE id = ?',
+      [gebruikerId]
+    );
+    if (rijen.length === 0) {
+      return res.status(404).json({ success: false, code: 'NIET_INGELOGD', fout: 'Account niet gevonden.' });
+    }
+    const g = rijen[0];
+    return res.json({
+      success: true,
+      gebruiker: { naam: g.gebruikersnaam, elo: g.elo, gewonnen: g.gewonnen, verloren: g.verloren, remise: g.remise }
+    });
+  } catch (err) {
+    console.error('Fout bij ophalen gegevens:', err);
+    return res.status(500).json({ success: false, fout: 'Database fout.' });
+  }
+});
+
 // GESCHIEDENIS: de laatste partijen van de ingelogde gebruiker (+ actuele stats)
 app.post('/api/geschiedenis', async (req, res) => {
   const gebruikerId = controleerToken(req.body.token);
@@ -654,8 +683,13 @@ app.post('/api/vrienden', async (req, res) => {
       [ik, ik, ik]
     );
     const persoon = r => ({ id: r.id, naam: r.naam, elo: r.elo });
+    ruimUitnodigingenOp();
+    const uitnodigingenVoorMij = [...uitnodigingen.values()]
+      .filter(u => u.naarId === ik)
+      .map(u => ({ id: u.id, naam: u.vanNaam, tijd: u.tijd }));
     return res.json({
       success: true,
+      uitnodigingen: uitnodigingenVoorMij,
       vrienden: rijen.filter(r => r.status === 'vrienden').map(persoon),
       inkomend: rijen.filter(r => r.status === 'verzoek' && r.van_id !== ik).map(persoon),
       uitgaand: rijen.filter(r => r.status === 'verzoek' && r.van_id === ik).map(persoon)
@@ -751,6 +785,109 @@ app.post('/api/vriend/verwijderen', async (req, res) => {
 });
 
 // -----------------------------------------------------------------------------
+// UITNODIGINGEN: een vriend uitdagen voor een partij
+// -----------------------------------------------------------------------------
+// Een uitnodiging verwijst naar een privékamer waarin de uitdager wacht.
+// Ze staan alleen in het geheugen: ze zijn kort geldig (max. 10 minuten).
+const uitnodigingen = new Map();
+let volgendeUitnodigingId = 1;
+
+function uitnodigingGeldig(u) {
+  const leeftijd = Date.now() - u.aangemaakt;
+  if (leeftijd > 10 * 60 * 1000) return false;
+  const kamer = kamers.get(u.kamerId);
+  // Uitdager is nog onderweg naar de kamer (max. 1 minuut), of zit er al te wachten
+  if (!kamer) return !u.kamerGezien && leeftijd < 60 * 1000;
+  return !!kamer.wachtendeSpeler && !kamer.spelerWit;
+}
+
+function ruimUitnodigingenOp() {
+  for (const [id, u] of uitnodigingen) {
+    if (!uitnodigingGeldig(u)) uitnodigingen.delete(id);
+  }
+}
+
+// Vriend uitdagen: id = id van de vriendschap, tijd = 3, 5 of 10 minuten
+app.post('/api/uitdagen', async (req, res) => {
+  const start = await vriendenStart(req, res);
+  if (!start) return;
+  const { database, gebruikerId: ik } = start;
+  const tijd = [3, 5, 10].includes(Number(req.body.tijd)) ? Number(req.body.tijd) : 10;
+  try {
+    const [rijen] = await database.query(
+      `SELECT v.van_id, v.naar_id, ik.gebruikersnaam AS mijn_naam, ander.gebruikersnaam AS ander_naam
+         FROM vriendschappen v
+         JOIN gebruikers ik ON ik.id = ?
+         JOIN gebruikers ander ON ander.id = CASE WHEN v.van_id = ? THEN v.naar_id ELSE v.van_id END
+        WHERE v.id = ? AND v.status = 'vrienden' AND (v.van_id = ? OR v.naar_id = ?)`,
+      [ik, ik, Number(req.body.id), ik, ik]
+    );
+    if (rijen.length === 0) {
+      return res.status(404).json({ success: false, fout: 'Je kunt alleen je vrienden uitdagen.' });
+    }
+    const r = rijen[0];
+    const anderId = r.van_id === ik ? r.naar_id : r.van_id;
+
+    // Een oudere uitnodiging van jou aan deze vriend vervalt
+    for (const [id, u] of uitnodigingen) {
+      if (u.vanId === ik && u.naarId === anderId) uitnodigingen.delete(id);
+    }
+
+    let kamerId;
+    do { kamerId = maakKamerId(); } while (kamers.has(kamerId));
+
+    const u = {
+      id: volgendeUitnodigingId++,
+      vanId: ik,
+      vanNaam: r.mijn_naam,
+      naarId: anderId,
+      tijd,
+      kamerId,
+      aangemaakt: Date.now(),
+      kamerGezien: false
+    };
+    uitnodigingen.set(u.id, u);
+    console.log(`⚔️ ${r.mijn_naam} daagt ${r.ander_naam} uit (${tijd} min, kamer ${kamerId})`);
+    return res.json({ success: true, kamerId, tijd, naam: r.ander_naam });
+  } catch (err) {
+    return vriendenFout(res, err);
+  }
+});
+
+// Uitnodiging accepteren (= naar de kamer gaan) of weigeren
+app.post('/api/uitnodiging/reactie', async (req, res) => {
+  const start = await vriendenStart(req, res);
+  if (!start) return;
+  const { database, gebruikerId: ik } = start;
+  const u = uitnodigingen.get(Number(req.body.id));
+  if (!u || u.naarId !== ik) {
+    return res.status(404).json({ success: false, fout: 'Deze uitnodiging bestaat niet meer.' });
+  }
+  uitnodigingen.delete(u.id);
+  if (!uitnodigingGeldig(u)) {
+    return res.json({ success: false, fout: `De uitnodiging van ${u.vanNaam} is verlopen.` });
+  }
+  if (req.body.accepteren) {
+    return res.json({ success: true, kamerId: u.kamerId, tijd: u.tijd });
+  }
+
+  // Geweigerd: laat het de wachtende uitdager meteen weten
+  try {
+    const [rijen] = await database.query('SELECT gebruikersnaam FROM gebruikers WHERE id = ?', [ik]);
+    const kamer = kamers.get(u.kamerId);
+    if (kamer?.wachtendeSpeler) {
+      stuurBericht(kamer.wachtendeSpeler.ws, {
+        type: 'uitnodigingGeweigerd',
+        tekst: `${rijen[0]?.gebruikersnaam || 'Je vriend'} heeft je uitnodiging geweigerd.`
+      });
+    }
+  } catch (err) {
+    console.error('Fout bij weigeren uitnodiging:', err);
+  }
+  return res.json({ success: true });
+});
+
+// -----------------------------------------------------------------------------
 // STAP 4: WebSocket-server koppelen aan de HTTP-server
 // -----------------------------------------------------------------------------
 const server = http.createServer(app);
@@ -783,6 +920,30 @@ function stuurNaarKamer(kamer, data) {
   if (kamer.spelerZwart) stuurBericht(kamer.spelerZwart.ws, data);
 }
 
+// ELO-formule (zoals bij de FIDE): K = 32, minimaal 100 ELO.
+// score: 1 = gewonnen, 0.5 = remise, 0 = verloren. Geeft het aantal punten terug.
+function eloVerschil(eigen, tegen, score) {
+  if (eigen === null || tegen === null) return 0;
+  const verwacht = 1 / (1 + Math.pow(10, (tegen - eigen) / 400));
+  const nieuw = Math.max(100, Math.round(eigen + 32 * (score - verwacht)));
+  return nieuw - eigen;
+}
+
+// ELO van spelers uit de database halen (null als de speler niet bestaat)
+async function haalEloOp(namen) {
+  const database = await getDatabase();
+  if (!database) return {};
+  try {
+    const [rijen] = await database.query(
+      `SELECT gebruikersnaam, elo FROM gebruikers WHERE gebruikersnaam IN (${namen.map(() => '?').join(', ')})`,
+      namen
+    );
+    return Object.fromEntries(rijen.map(r => [r.gebruikersnaam, r.elo]));
+  } catch (e) {
+    return {};
+  }
+}
+
 // Een partij afronden: ELO en statistieken bijwerken en de partij opslaan
 // in de geschiedenis. winnaarKleur is 'wit', 'zwart' of null (remise).
 // Wordt maar één keer per partij uitgevoerd.
@@ -805,14 +966,13 @@ async function beeindigSpel(kamer, winnaarKleur, reden) {
     const witElo = eloVan(witNaam);
     const zwartElo = eloVan(zwartNaam);
 
-    // Winnaar +10, verliezer -10 (maar nooit onder de 100), remise 0
-    const punten = (elo, kleur) => {
-      if (elo === null || !winnaarKleur) return 0;
-      return kleur === winnaarKleur ? 10 : Math.max(100, elo - 10) - elo;
-    };
-    const witPunten = punten(witElo, 'wit');
-    const zwartPunten = punten(zwartElo, 'zwart');
+    // Echte ELO-berekening: winnen van een sterkere speler levert meer op,
+    // verliezen van een zwakkere speler kost meer. Remise kan ook punten geven/kosten.
+    const scoreWit = !winnaarKleur ? 0.5 : winnaarKleur === 'wit' ? 1 : 0;
+    const witPunten = eloVerschil(witElo, zwartElo, scoreWit);
+    const zwartPunten = eloVerschil(zwartElo, witElo, 1 - scoreWit);
 
+    // Gast of onbekende speler: geen ELO bijwerken
     const kolom = kleur => !winnaarKleur ? 'remise' : kleur === winnaarKleur ? 'gewonnen' : 'verloren';
     await database.query(`UPDATE gebruikers SET ${kolom('wit')} = ${kolom('wit')} + 1, elo = elo + ? WHERE gebruikersnaam = ?`, [witPunten, witNaam]);
     await database.query(`UPDATE gebruikers SET ${kolom('zwart')} = ${kolom('zwart')} + 1, elo = elo + ? WHERE gebruikersnaam = ?`, [zwartPunten, zwartNaam]);
@@ -821,7 +981,23 @@ async function beeindigSpel(kamer, winnaarKleur, reden) {
       'INSERT INTO partijen (wit, zwart, wit_elo, zwart_elo, wit_punten, zwart_punten, uitslag, reden, tijd_minuten) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
       [witNaam, zwartNaam, witElo, zwartElo, witPunten, zwartPunten, winnaarKleur || 'remise', reden, kamer.tijdMinuten || null]
     );
-    console.log(`♟️ Partij opgeslagen: ${witNaam} - ${zwartNaam} (${winnaarKleur || 'remise'}, ${reden})`);
+    console.log(`♟️ Partij opgeslagen: ${witNaam} (${witElo}${witPunten >= 0 ? '+' : ''}${witPunten}) - ${zwartNaam} (${zwartElo}${zwartPunten >= 0 ? '+' : ''}${zwartPunten}) (${winnaarKleur || 'remise'}, ${reden})`);
+
+    // Beide spelers meteen hun nieuwe ELO laten zien
+    const [nieuw] = await database.query(
+      'SELECT gebruikersnaam, elo FROM gebruikers WHERE gebruikersnaam IN (?, ?)',
+      [witNaam, zwartNaam]
+    );
+    const nieuwVan = naam => nieuw.find(r => r.gebruikersnaam === naam)?.elo ?? null;
+    const stuurElo = (speler, punten, oud, tegenstander) => stuurBericht(speler.ws, {
+      type: 'eloUpdate',
+      oud,
+      nieuw: nieuwVan(speler.naam),
+      punten,
+      tegenstanderElo: nieuwVan(tegenstander.naam)
+    });
+    if (witElo !== null) stuurElo(kamer.spelerWit, witPunten, witElo, kamer.spelerZwart);
+    if (zwartElo !== null) stuurElo(kamer.spelerZwart, zwartPunten, zwartElo, kamer.spelerWit);
   } catch (e) {
     console.error('Fout bij opslaan van de partij:', e);
   }
@@ -884,7 +1060,7 @@ function startSchaakKlok(kamer) {
 // -----------------------------------------------------------------------------
 // STAP 6: Een nieuw spel starten tussen twee spelers
 // -----------------------------------------------------------------------------
-function startNieuwSpel(kamerId, speler1, speler2, tijdMinuten) {
+async function startNieuwSpel(kamerId, speler1, speler2, tijdMinuten) {
   const tijdSeconden = (tijdMinuten > 0 ? tijdMinuten : 10) * 60;
 
   // RANDOM KLEURVERDELING (50% kans op wit of zwart)
@@ -913,11 +1089,17 @@ function startNieuwSpel(kamerId, speler1, speler2, tijdMinuten) {
   spelerZwart.ws.kamerId = kamerId;
   spelerZwart.ws.kleur = 'zwart';
 
+  // Actuele ELO uit de database (niet wat de browser zegt)
+  const elos = await haalEloOp([spelerWit.naam, spelerZwart.naam]);
+  if (elos[spelerWit.naam] != null) spelerWit.elo = elos[spelerWit.naam];
+  if (elos[spelerZwart.naam] != null) spelerZwart.elo = elos[spelerZwart.naam];
+
   // Bericht naar speler Wit
   stuurBericht(spelerWit.ws, {
     type: 'spelGestart',
     kamerId: kamerId,
     jouwKleur: 'wit',
+    jouwElo: spelerWit.elo,
     tegenstanderNaam: spelerZwart.naam,
     tegenstanderElo: spelerZwart.elo,
     tijdWit: tijdSeconden,
@@ -930,6 +1112,7 @@ function startNieuwSpel(kamerId, speler1, speler2, tijdMinuten) {
     type: 'spelGestart',
     kamerId: kamerId,
     jouwKleur: 'zwart',
+    jouwElo: spelerZwart.elo,
     tegenstanderNaam: spelerWit.naam,
     tegenstanderElo: spelerWit.elo,
     tijdWit: tijdSeconden,
@@ -1017,6 +1200,9 @@ wss.on('connection', (ws) => {
         };
         kamers.set(kamerId, kamer);
         ws.kamerId = kamerId;
+        for (const u of uitnodigingen.values()) {
+          if (u.kamerId === kamerId) u.kamerGezien = true;
+        }
 
         stuurBericht(ws, {
           type: 'kamerAangemaakt',

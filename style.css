@@ -14,6 +14,12 @@ body.bord{background:url(img/achtergrond.png) 0 0/640px 640px repeat}
 .nav a.knop-nav{background:var(--olijf);color:#fff;text-decoration:none;font-size:20px;
   padding:6px 16px;border-radius:30px;box-shadow:0 3px 6px rgba(0,0,0,.35);transition:.15s}
 .nav a.knop-nav:hover,.nav a.actief{background:var(--lime)}
+/* rood uitroepteken bij Vrienden: er wacht een vriendverzoek of uitnodiging */
+.nav-badge{display:inline-grid;place-items:center;width:1.15em;height:1.15em;margin-left:6px;border-radius:50%;
+  background:#e02424;color:#fff;font-weight:900;font-size:.85em;line-height:1;vertical-align:middle;
+  box-shadow:0 0 0 2px #fff;animation:badge-puls 1.6s ease-in-out infinite}
+@keyframes badge-puls{50%{transform:scale(1.18)}}
+@media(prefers-reduced-motion:reduce){.nav-badge{animation:none}}
 main{display:flex;flex-direction:column;align-items:center;padding:28px 16px 48px;gap:28px}
 .paneel{background:var(--bruin);width:100%;max-width:528px;padding:28px 60px 30px;
   display:flex;flex-direction:column;align-items:center;gap:18px}

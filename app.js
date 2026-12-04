@@ -214,7 +214,6 @@ function vulSpelen() {
     return;
   }
 
-  laadVrienden();
   if ($('#geschiedenis')) laadGeschiedenis();
 
   // Privékamer aanmaken
@@ -267,7 +266,10 @@ const persoonRij = (p, knoppen) => `
     </div>
   </div>`;
 
-// Haalt vrienden + verzoeken op en vult de lijsten op de pagina en het teller-bolletje in de menubalk
+// Haalt vrienden, verzoeken en uitnodigingen op en vult de lijsten op de pagina
+// en het uitroepteken (!) bij "Vrienden" in de menubalk
+let vorigeVriendenData = '';
+const geziene_uitnodigingen = new Set();
 async function laadVrienden() {
   const data = await vriendApi('/api/vrienden');
   const vLijst = $('#vriendenLijst');
@@ -277,20 +279,49 @@ async function laadVrienden() {
     return;
   }
 
-  // Aantal binnengekomen verzoeken in de menubalk tonen
+  // "!" in de menubalk als er een vriendverzoek of uitnodiging op je wacht
   const navLink = document.querySelector('.nav a[href="vrienden.html"]');
-  if (navLink) navLink.textContent = data.inkomend.length ? `Vrienden (${data.inkomend.length})` : 'Vrienden';
+  const ietsNieuws = data.inkomend.length + data.uitnodigingen.length > 0;
+  if (navLink) {
+    navLink.innerHTML = 'Vrienden' + (ietsNieuws ? '<span class="nav-badge" title="Je hebt een vriendverzoek of uitnodiging">!</span>' : '');
+  }
+
+  // Nieuwe uitnodiging? Laat het meteen zien
+  for (const u of data.uitnodigingen) {
+    if (!geziene_uitnodigingen.has(u.id)) {
+      geziene_uitnodigingen.add(u.id);
+      melding(`⚔️ ${u.naam} daagt je uit voor een partij van ${u.tijd} min!`);
+    }
+  }
+
+  // Alleen opnieuw tekenen als er iets veranderd is (anders springt je tijdkeuze terug)
+  const nieuw = JSON.stringify(data);
+  if (nieuw === vorigeVriendenData) return;
+  vorigeVriendenData = nieuw;
+
+  const opVriendenPagina = !!zLijst;
+  const uitnodigingRijen = data.uitnodigingen.map(u => persoonRij({ naam: u.naam, elo: `${u.tijd} min` }, `
+      <span style="color:#ffd54a; font-weight:bold;">⚔️ Daagt je uit!</span>
+      <button class="klein" data-uitnodiging-ja="${u.id}">Spelen</button>
+      <button class="klein" data-uitnodiging-nee="${u.id}" style="background:#9a3d3d; box-shadow:0 3px 0 #642828;">Weigeren</button>`)).join('');
 
   if (vLijst) {
-    const opVriendenPagina = !!zLijst;
     let html = data.vrienden.length === 0
       ? tekstRegel('Je hebt nog geen vrienden.')
-      : data.vrienden.map(v => persoonRij(v, opVriendenPagina
-          ? `<button class="klein" data-vriend-weg="${v.id}" data-naam="${veilig(v.naam)}">Verwijderen</button>`
-          : '')).join('');
-    // Op de speelpagina een verwijzing naar openstaande verzoeken
-    if (!opVriendenPagina && data.inkomend.length) {
-      html = tekstRegel(`<a href="vrienden.html" style="color:#ffd54a; font-weight:bold;">📨 ${data.inkomend.length} nieuw vriendverzoek${data.inkomend.length > 1 ? 'en' : ''}</a>`) + html;
+      : data.vrienden.map(v => persoonRij(v, `
+          <select class="klein" data-tijd-keuze aria-label="Speeltijd" style="width:100%; max-width:150px; font-size:15px; padding:5px 10px;">
+            <option value="3">3 min</option>
+            <option value="5">5 min</option>
+            <option value="10" selected>10 min</option>
+          </select>
+          <button class="klein" data-uitdagen="${v.id}" data-naam="${veilig(v.naam)}">⚔️ Uitdagen</button>
+          ${opVriendenPagina ? `<button class="klein" data-vriend-weg="${v.id}" data-naam="${veilig(v.naam)}" style="background:#7a6a4a; box-shadow:0 3px 0 #4d4020;">Verwijderen</button>` : ''}`)).join('');
+    // Op de speelpagina: uitnodigingen bovenaan en een verwijzing naar vriendverzoeken
+    if (!opVriendenPagina) {
+      if (data.inkomend.length) {
+        html = tekstRegel(`<a href="vrienden.html" style="color:#ffd54a; font-weight:bold;">📨 ${data.inkomend.length} nieuw vriendverzoek${data.inkomend.length > 1 ? 'en' : ''}</a>`) + html;
+      }
+      html = uitnodigingRijen + html;
     }
     vLijst.innerHTML = html;
   }
@@ -302,16 +333,13 @@ async function laadVrienden() {
     const uitgaand = data.uitgaand.map(v => persoonRij(v, `
       <span style="opacity:0.85;">Verzoek verstuurd</span>
       <button class="klein" data-vriend-weg="${v.id}" data-naam="">Intrekken</button>`)).join('');
-    zLijst.innerHTML = (inkomend || uitgaand) ? inkomend + uitgaand : tekstRegel('Geen openstaande verzoeken.');
+    const alles = uitnodigingRijen + inkomend + uitgaand;
+    zLijst.innerHTML = alles || tekstRegel('Geen openstaande verzoeken.');
   }
 }
 
 function vulVrienden() {
   if (!gebruiker()) return location.replace('login.html');
-  laadVrienden();
-  // Elke 15 seconden verversen, zodat nieuwe verzoeken vanzelf verschijnen
-  setInterval(() => { if (!document.hidden) laadVrienden(); }, 15000);
-
   $('#vriendForm')?.addEventListener('submit', async e => {
     e.preventDefault();
     const veld = $('#vriendNaam');
@@ -323,11 +351,28 @@ function vulVrienden() {
 
 // Knoppen in de vriendenlijsten
 document.addEventListener('click', async e => {
-  const b = e.target.closest('[data-verzoek-ja],[data-verzoek-nee],[data-vriend-weg]');
+  const b = e.target.closest('[data-verzoek-ja],[data-verzoek-nee],[data-vriend-weg],[data-uitdagen],[data-uitnodiging-ja],[data-uitnodiging-nee]');
   if (!b) return;
   b.disabled = true;
   let data;
-  if (b.dataset.verzoekJa || b.dataset.verzoekNee) {
+
+  if (b.dataset.uitdagen) {
+    // Vriend uitdagen: jij gaat in een privékamer wachten, je vriend krijgt een uitnodiging
+    const tijd = b.closest('.info')?.querySelector('[data-tijd-keuze]')?.value || 10;
+    data = await vriendApi('/api/uitdagen', { id: b.dataset.uitdagen, tijd });
+    if (data.success) {
+      location.href = `chess.html?kamer=${data.kamerId}&tijd=${data.tijd}&vriend=${encodeURIComponent(data.naam)}`;
+      return;
+    }
+  } else if (b.dataset.uitnodigingJa || b.dataset.uitnodigingNee) {
+    const accepteren = !!b.dataset.uitnodigingJa;
+    data = await vriendApi('/api/uitnodiging/reactie', { id: b.dataset.uitnodigingJa || b.dataset.uitnodigingNee, accepteren });
+    if (data.success && accepteren) {
+      location.href = `chess.html?kamer=${data.kamerId}&tijd=${data.tijd}`;
+      return;
+    }
+    if (data.success) melding('Uitnodiging geweigerd');
+  } else if (b.dataset.verzoekJa || b.dataset.verzoekNee) {
     const accepteren = !!b.dataset.verzoekJa;
     data = await vriendApi('/api/vriendverzoek/reactie', { id: b.dataset.verzoekJa || b.dataset.verzoekNee, accepteren });
     if (data.success) melding(accepteren ? 'Vriendverzoek geaccepteerd 🎉' : 'Vriendverzoek geweigerd');
@@ -337,6 +382,7 @@ document.addEventListener('click', async e => {
     if (data.success) melding(b.dataset.naam ? 'Vriend verwijderd' : 'Verzoek ingetrokken');
   }
   if (!data.success) melding(data.fout || 'Er ging iets mis');
+  b.disabled = false;
   laadVrienden();
 });
 
@@ -359,6 +405,7 @@ async function laadGeschiedenis() {
 
   // Actuele ELO en statistieken ook in de lokale sessie bijwerken
   LS.setItem('gebruiker', JSON.stringify({ ...gebruiker(), ...data.gebruiker }));
+  toonMijnStats(data.gebruiker);
 
   if (data.partijen.length === 0) return toon('Je hebt nog geen partijen gespeeld.');
 
@@ -415,8 +462,7 @@ function vulProfiel() {
   const pFoto = $('#pFoto');
   const pGewonnen = $('#pGewonnen');
   if (pNaam) pNaam.textContent = g.naam;
-  if (pElo) pElo.textContent = g.elo || 1200;
-  if (pGewonnen) pGewonnen.textContent = g.gewonnen || 0;
+  toonMijnStats(g); // eerst de opgeslagen waarden, daarna ververst uit de database
 
   // Foto tonen (of de standaard pion als er geen foto is)
   const toonFoto = foto => {
@@ -468,8 +514,40 @@ function vulProfiel() {
   });
 }
 
-// Op andere pagina's (zoals profiel) alleen het aantal vriendverzoeken in de menubalk tonen
-if (gebruiker() && !['spelen', 'vrienden'].includes(pad) && document.querySelector('.nav a[href="vrienden.html"]')) laadVrienden();
+// -----------------------------------------------------------------------------
+// STAP 8: Eigen ELO en statistieken altijd actueel (uit de database)
+// -----------------------------------------------------------------------------
+function toonMijnStats(s) {
+  const zet = (sel, waarde) => { const el = $(sel); if (el && waarde != null) el.textContent = waarde; };
+  zet('#mijnElo', s.elo);
+  zet('#pElo', s.elo);
+  zet('#pGewonnen', s.gewonnen ?? 0);
+  zet('#pVerloren', s.verloren ?? 0);
+  zet('#pRemise', s.remise ?? 0);
+}
+
+async function verversMijnStats() {
+  const g = gebruiker();
+  if (!g?.token) return;
+  try {
+    const data = await postJson('/api/ik', { token: g.token });
+    if (!data.success) return;
+    LS.setItem('gebruiker', JSON.stringify({ ...gebruiker(), ...data.gebruiker }));
+    toonMijnStats(data.gebruiker);
+  } catch (e) { /* offline: dan blijven de opgeslagen waarden staan */ }
+}
+
+if (gebruiker()) {
+  toonMijnStats(gebruiker());
+  verversMijnStats();
+}
+
+// Op elke pagina met menubalk: vrienden, verzoeken en uitnodigingen laden en
+// elke 15 seconden verversen, zodat een nieuw verzoek of uitnodiging vanzelf verschijnt
+if (gebruiker() && document.querySelector('.nav a[href="vrienden.html"]')) {
+  laadVrienden();
+  setInterval(() => { if (!document.hidden) laadVrienden(); }, 15000);
+}
 
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('sw.js').catch(() => {});
