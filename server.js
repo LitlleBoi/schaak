@@ -145,6 +145,21 @@ async function maakPostgresTabel(database) {
     )
   `);
   await database.query('ALTER TABLE gebruikers ADD COLUMN IF NOT EXISTS foto TEXT NULL');
+  await database.query(`
+    CREATE TABLE IF NOT EXISTS partijen (
+      id SERIAL PRIMARY KEY,
+      wit VARCHAR(50) NOT NULL,
+      zwart VARCHAR(50) NOT NULL,
+      wit_elo INT NULL,
+      zwart_elo INT NULL,
+      wit_punten INT DEFAULT 0,
+      zwart_punten INT DEFAULT 0,
+      uitslag VARCHAR(10) NOT NULL,
+      reden VARCHAR(20) NULL,
+      tijd_minuten INT NULL,
+      gespeeld_op TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
 }
 
 // Initialiseer of haal de database op (met automatische herverbinding)
@@ -164,7 +179,7 @@ async function getDatabase() {
       const pgDb = maakPostgresDb();
       await maakPostgresTabel(pgDb);
       db = pgDb;
-      console.log('✅ PostgreSQL Database verbonden & tabel `gebruikers` is klaar!');
+      console.log('✅ PostgreSQL Database verbonden & tabellen `gebruikers` en `partijen` zijn klaar!');
       return db;
     }
 
@@ -220,7 +235,25 @@ async function getDatabase() {
       if (e.code !== 'ER_DUP_FIELDNAME') throw e; // kolom bestaat al = prima
     }
 
-    console.log('✅ MySQL Database verbonden & tabel `gebruikers` is klaar!');
+    // Gespeelde partijen (voor de geschiedenis op de speelpagina)
+    await db.query(`
+      CREATE TABLE IF NOT EXISTS \`partijen\` (
+        \`id\` INT AUTO_INCREMENT PRIMARY KEY,
+        \`wit\` VARCHAR(50) NOT NULL,
+        \`zwart\` VARCHAR(50) NOT NULL,
+        \`wit_elo\` INT NULL,
+        \`zwart_elo\` INT NULL,
+        \`wit_punten\` INT DEFAULT 0,
+        \`zwart_punten\` INT DEFAULT 0,
+        \`uitslag\` VARCHAR(10) NOT NULL,
+        \`reden\` VARCHAR(20) NULL,
+        \`tijd_minuten\` INT NULL,
+        \`gespeeld_op\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        INDEX (\`wit\`), INDEX (\`zwart\`)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+    `);
+
+    console.log('✅ MySQL Database verbonden & tabellen `gebruikers` en `partijen` zijn klaar!');
     return db;
   } catch (err) {
     db = null;
@@ -511,6 +544,54 @@ app.post('/api/profielfoto', async (req, res) => {
   }
 });
 
+// GESCHIEDENIS: de laatste partijen van de ingelogde gebruiker (+ actuele stats)
+app.post('/api/geschiedenis', async (req, res) => {
+  const gebruikerId = controleerToken(req.body.token);
+  if (!gebruikerId) {
+    return res.status(401).json({ success: false, code: 'NIET_INGELOGD', fout: 'Log opnieuw in.' });
+  }
+  const database = await getDatabase();
+  if (!database) {
+    return res.status(503).json({ success: false, code: 'MYSQL_OFFLINE', fout: dbOfflineTekst() });
+  }
+  try {
+    const [gebruikers] = await database.query(
+      'SELECT gebruikersnaam, elo, gewonnen, verloren, remise FROM gebruikers WHERE id = ?',
+      [gebruikerId]
+    );
+    if (gebruikers.length === 0) {
+      return res.status(404).json({ success: false, code: 'NIET_INGELOGD', fout: 'Account niet gevonden.' });
+    }
+    const ik = gebruikers[0];
+    const [rijen] = await database.query(
+      'SELECT * FROM partijen WHERE wit = ? OR zwart = ? ORDER BY id DESC LIMIT 20',
+      [ik.gebruikersnaam, ik.gebruikersnaam]
+    );
+    const partijen = rijen.map(p => {
+      const kleur = p.wit === ik.gebruikersnaam ? 'wit' : 'zwart';
+      const tegen = kleur === 'wit' ? 'zwart' : 'wit';
+      return {
+        tegenstander: p[tegen],
+        tegenstanderElo: p[tegen + '_elo'],
+        kleur,
+        uitslag: p.uitslag === 'remise' ? 'remise' : p.uitslag === kleur ? 'winst' : 'verlies',
+        punten: p[kleur + '_punten'],
+        reden: p.reden,
+        tijd: p.tijd_minuten,
+        datum: p.gespeeld_op
+      };
+    });
+    return res.json({
+      success: true,
+      partijen,
+      gebruiker: { elo: ik.elo, gewonnen: ik.gewonnen, verloren: ik.verloren, remise: ik.remise }
+    });
+  } catch (err) {
+    console.error('Fout bij ophalen geschiedenis:', err);
+    return res.status(500).json({ success: false, fout: 'Database fout bij ophalen van de geschiedenis.' });
+  }
+});
+
 // -----------------------------------------------------------------------------
 // STAP 4: WebSocket-server koppelen aan de HTTP-server
 // -----------------------------------------------------------------------------
@@ -544,20 +625,47 @@ function stuurNaarKamer(kamer, data) {
   if (kamer.spelerZwart) stuurBericht(kamer.spelerZwart.ws, data);
 }
 
-// Update uitslag in MySQL database
-async function updateSpelStatistieken(winnaarNaam, verliezerNaam, isRemise) {
+// Een partij afronden: ELO en statistieken bijwerken en de partij opslaan
+// in de geschiedenis. winnaarKleur is 'wit', 'zwart' of null (remise).
+// Wordt maar één keer per partij uitgevoerd.
+async function beeindigSpel(kamer, winnaarKleur, reden) {
+  if (!kamer || kamer.uitslagOpgeslagen || !kamer.spelerWit || !kamer.spelerZwart) return;
+  kamer.uitslagOpgeslagen = true;
+
   const database = await getDatabase();
   if (!database) return;
+
+  const witNaam = kamer.spelerWit.naam;
+  const zwartNaam = kamer.spelerZwart.naam;
   try {
-    if (isRemise) {
-      if (winnaarNaam) await database.query('UPDATE gebruikers SET remise = remise + 1 WHERE gebruikersnaam = ?', [winnaarNaam]);
-      if (verliezerNaam) await database.query('UPDATE gebruikers SET remise = remise + 1 WHERE gebruikersnaam = ?', [verliezerNaam]);
-    } else {
-      if (winnaarNaam) await database.query('UPDATE gebruikers SET gewonnen = gewonnen + 1, elo = elo + 10 WHERE gebruikersnaam = ?', [winnaarNaam]);
-      if (verliezerNaam) await database.query('UPDATE gebruikers SET verloren = verloren + 1, elo = GREATEST(100, elo - 10) WHERE gebruikersnaam = ?', [verliezerNaam]);
-    }
+    // Actuele ELO uit de database (niet die van de browser, die kan verouderd zijn)
+    const [rijen] = await database.query(
+      'SELECT gebruikersnaam, elo FROM gebruikers WHERE gebruikersnaam IN (?, ?)',
+      [witNaam, zwartNaam]
+    );
+    const eloVan = naam => rijen.find(r => r.gebruikersnaam === naam)?.elo ?? null;
+    const witElo = eloVan(witNaam);
+    const zwartElo = eloVan(zwartNaam);
+
+    // Winnaar +10, verliezer -10 (maar nooit onder de 100), remise 0
+    const punten = (elo, kleur) => {
+      if (elo === null || !winnaarKleur) return 0;
+      return kleur === winnaarKleur ? 10 : Math.max(100, elo - 10) - elo;
+    };
+    const witPunten = punten(witElo, 'wit');
+    const zwartPunten = punten(zwartElo, 'zwart');
+
+    const kolom = kleur => !winnaarKleur ? 'remise' : kleur === winnaarKleur ? 'gewonnen' : 'verloren';
+    await database.query(`UPDATE gebruikers SET ${kolom('wit')} = ${kolom('wit')} + 1, elo = elo + ? WHERE gebruikersnaam = ?`, [witPunten, witNaam]);
+    await database.query(`UPDATE gebruikers SET ${kolom('zwart')} = ${kolom('zwart')} + 1, elo = elo + ? WHERE gebruikersnaam = ?`, [zwartPunten, zwartNaam]);
+
+    await database.query(
+      'INSERT INTO partijen (wit, zwart, wit_elo, zwart_elo, wit_punten, zwart_punten, uitslag, reden, tijd_minuten) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [witNaam, zwartNaam, witElo, zwartElo, witPunten, zwartPunten, winnaarKleur || 'remise', reden, kamer.tijdMinuten || null]
+    );
+    console.log(`♟️ Partij opgeslagen: ${witNaam} - ${zwartNaam} (${winnaarKleur || 'remise'}, ${reden})`);
   } catch (e) {
-    console.error('Fout bij bijwerken statistieken in MySQL:', e);
+    console.error('Fout bij opslaan van de partij:', e);
   }
 }
 
@@ -587,7 +695,7 @@ function startSchaakKlok(kamer) {
           winnaar: 'zwart',
           tekst: 'Tijd is om! Zwart wint op de klok.'
         });
-        updateSpelStatistieken(kamer.spelerZwart?.naam, kamer.spelerWit?.naam, false);
+        beeindigSpel(kamer, 'zwart', 'tijd');
       }
     } else {
       kamer.tijdZwart -= 1;
@@ -601,7 +709,7 @@ function startSchaakKlok(kamer) {
           winnaar: 'wit',
           tekst: 'Tijd is om! Wit wint op de klok.'
         });
-        updateSpelStatistieken(kamer.spelerWit?.naam, kamer.spelerZwart?.naam, false);
+        beeindigSpel(kamer, 'wit', 'tijd');
       }
     }
 
@@ -814,13 +922,11 @@ wss.on('connection', (ws) => {
           reden = 'schaakmat';
           winnaar = spelerKleur;
           tekst = `Schaakmat! ${winnaar.toUpperCase()} heeft gewonnen!`;
-          const winnaarNaam = spelerKleur === 'wit' ? kamer.spelerWit?.naam : kamer.spelerZwart?.naam;
-          const verliezerNaam = spelerKleur === 'wit' ? kamer.spelerZwart?.naam : kamer.spelerWit?.naam;
-          updateSpelStatistieken(winnaarNaam, verliezerNaam, false);
+          beeindigSpel(kamer, winnaar, 'schaakmat');
         } else if (kamer.schaakSpel.isDraw()) {
           reden = 'remise';
           tekst = 'Remise (gelijkspel)!';
-          updateSpelStatistieken(kamer.spelerWit?.naam, kamer.spelerZwart?.naam, true);
+          beeindigSpel(kamer, null, 'remise');
         }
 
         stuurNaarKamer(kamer, {
@@ -862,9 +968,8 @@ wss.on('connection', (ws) => {
       const opgevendeKleur = ws.kleur;
       const winnaar = opgevendeKleur === 'wit' ? 'zwart' : 'wit';
       const winnaarNaam = winnaar === 'wit' ? kamer.spelerWit?.naam : kamer.spelerZwart?.naam;
-      const verliezerNaam = opgevendeKleur === 'wit' ? kamer.spelerWit?.naam : kamer.spelerZwart?.naam;
 
-      updateSpelStatistieken(winnaarNaam, verliezerNaam, false);
+      beeindigSpel(kamer, winnaar, 'opgave');
 
       stuurNaarKamer(kamer, {
         type: 'spelEinde',
@@ -900,7 +1005,7 @@ wss.on('connection', (ws) => {
         kamer.spelAfgelopen = true;
         clearInterval(kamer.klokInterval);
 
-        updateSpelStatistieken(kamer.spelerWit?.naam, kamer.spelerZwart?.naam, true);
+        beeindigSpel(kamer, null, 'remise');
 
         stuurNaarKamer(kamer, {
           type: 'spelEinde',
@@ -932,6 +1037,10 @@ wss.on('connection', (ws) => {
         if (kamer.klokInterval) clearInterval(kamer.klokInterval);
 
         const overgeblevenWs = (ws === kamer.spelerWit?.ws) ? kamer.spelerZwart?.ws : kamer.spelerWit?.ws;
+        // Wie de partij verlaat verliest (alleen als de partij echt begonnen was)
+        if (kamer.spelerWit && kamer.spelerZwart) {
+          beeindigSpel(kamer, ws === kamer.spelerWit.ws ? 'zwart' : 'wit', 'verlaten');
+        }
         stuurBericht(overgeblevenWs, {
           type: 'tegenstanderVerlaten',
           tekst: 'De tegenstander heeft de verbinding verbroken. Jij wint!'

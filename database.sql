@@ -25,6 +25,18 @@ CREATE TABLE IF NOT EXISTS `gebruikers` (
   `aangemaakt_op` TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
--- 3. Voeg eventueel alvast een test-account toe (wachtwoord: test1234)
-INSERT IGNORE INTO `gebruikers` (`id`, `gebruikersnaam`, `wachtwoord`, `elo`, `gewonnen`, `verloren`, `remise`)
-VALUES (1, 'GrootmeesterNL', 'test1234', 1500, 10, 2, 1);
+-- 3. Gespeelde partijen (voor de geschiedenis op de speelpagina)
+CREATE TABLE IF NOT EXISTS `partijen` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `wit` VARCHAR(50) NOT NULL,
+  `zwart` VARCHAR(50) NOT NULL,
+  `wit_elo` INT NULL,
+  `zwart_elo` INT NULL,
+  `wit_punten` INT DEFAULT 0,
+  `zwart_punten` INT DEFAULT 0,
+  `uitslag` VARCHAR(10) NOT NULL,
+  `reden` VARCHAR(20) NULL,
+  `tijd_minuten` INT NULL,
+  `gespeeld_op` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  INDEX (`wit`), INDEX (`zwart`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

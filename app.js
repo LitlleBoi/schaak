@@ -203,11 +203,8 @@ $('#loginForm')?.addEventListener('submit', async e => {
 // -----------------------------------------------------------------------------
 // STAP 6: Speelpagina en Profielfuncties
 // -----------------------------------------------------------------------------
-const vrienden = [{ naam: 'GrootmeesterNL', elo: 1500 }, { naam: 'SchaakKoning', elo: 1450 }];
-const historie = [
-  { naam: 'GrootmeesterNL', elo: 1500, punten: -8 },
-  { naam: 'SchaakKoning', elo: 1450, punten: 8 }
-];
+const vrienden = []; // nog geen echte vriendenlijst: geen nep-namen tonen
+const redenTekst = { schaakmat: 'schaakmat', tijd: 'op tijd', opgave: 'opgegeven', remise: 'remise', verlaten: 'verlaten' };
 const pion = `<div class="pion"><img src="img/pion.png" alt=""></div>`;
 const tijdKnoppen = `
   <button class="klein" data-tijd="10">10 min</button>
@@ -225,7 +222,9 @@ function vulSpelen() {
 
   const v = $('#vriendenLijst');
   if (v) {
-    v.innerHTML = vrienden.map(f => `
+    v.innerHTML = vrienden.length === 0
+      ? '<p style="text-align:center; opacity:0.85;">Je hebt nog geen vrienden.</p>'
+      : vrienden.map(f => `
       <div class="rij">
         ${pion}
         <div class="info">
@@ -236,27 +235,7 @@ function vulSpelen() {
     `).join('');
   }
 
-  const h = $('#geschiedenis');
-  if (h) {
-    h.innerHTML = historie.map(g => `
-      <div class="rij">
-        <div class="gesch">
-          <div class="pion" style="width:80px;height:80px">
-            <img src="img/pion.png" style="width:44px" alt="">
-          </div>
-          <div class="punten">
-            <span class="teken ${g.punten < 0 ? 'min' : 'plus'}">${g.punten < 0 ? '−' : '+'}</span>
-            ${g.punten < 0 ? '-' : '+'}${Math.abs(g.punten)}
-          </div>
-        </div>
-        <div class="info">
-          <span>${g.naam} (${g.elo})</span>
-          <button class="klein" data-actie="rematch">Rematch</button>
-          <button class="klein" data-actie="verzoek">Vriendverzoek</button>
-        </div>
-      </div>
-    `).join('');
-  }
+  if ($('#geschiedenis')) laadGeschiedenis();
 
   // Privékamer aanmaken
   $('#maakKamerKnop')?.addEventListener('click', () => {
@@ -275,6 +254,56 @@ function vulSpelen() {
   });
 }
 
+// Echte geschiedenis ophalen uit de database (laatste 20 partijen)
+const veilig = t => String(t ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+async function laadGeschiedenis() {
+  const h = $('#geschiedenis');
+  const g = gebruiker();
+  const toon = tekst => { h.innerHTML = `<p style="text-align:center; opacity:0.85;">${tekst}</p>`; };
+  if (!g?.token) return toon('Log opnieuw in om je geschiedenis te zien.');
+  toon('Geschiedenis laden…');
+
+  let data;
+  try {
+    data = await postJson('/api/geschiedenis', { token: g.token });
+  } catch (e) {
+    return toon('Kon de geschiedenis niet laden.');
+  }
+  if (!data.success) return toon(data.fout || 'Kon de geschiedenis niet laden.');
+
+  // Actuele ELO en statistieken ook in de lokale sessie bijwerken
+  LS.setItem('gebruiker', JSON.stringify({ ...gebruiker(), ...data.gebruiker }));
+
+  if (data.partijen.length === 0) return toon('Je hebt nog geen partijen gespeeld.');
+
+  h.innerHTML = data.partijen.map(p => {
+    const teken = p.uitslag === 'winst' ? 'plus' : p.uitslag === 'verlies' ? 'min' : '';
+    const symbool = p.uitslag === 'winst' ? '+' : p.uitslag === 'verlies' ? '−' : '=';
+    const punten = p.punten > 0 ? `+${p.punten}` : p.punten < 0 ? `−${Math.abs(p.punten)}` : '±0';
+    const datum = p.datum ? new Date(p.datum).toLocaleDateString('nl-NL', { day: 'numeric', month: 'short' }) : '';
+    const uitslag = { winst: 'Gewonnen', verlies: 'Verloren', remise: 'Remise' }[p.uitslag];
+    return `
+      <div class="rij">
+        <div class="gesch">
+          <div class="pion" style="width:80px;height:80px">
+            <img src="img/pion.png" style="width:44px" alt="">
+          </div>
+          <div class="punten">
+            <span class="teken ${teken}" style="${teken ? '' : 'background:#ccc'}">${symbool}</span>
+            ${punten}
+          </div>
+        </div>
+        <div class="info">
+          <span>${veilig(p.tegenstander)}${p.tegenstanderElo != null ? ` (${p.tegenstanderElo})` : ''}</span>
+          <span style="font-size:13px; opacity:0.85;">${uitslag} (${redenTekst[p.reden] || p.reden}) · ${p.tijd || 10} min als ${p.kleur} · ${datum}</span>
+          <button class="klein" data-actie="rematch" data-tijd-rematch="${p.tijd || 10}">Rematch</button>
+          <button class="klein" data-actie="verzoek">Vriendverzoek</button>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
 // Klik events op tijd-knoppen (3 min, 10 min, etc.)
 document.addEventListener('click', e => {
   const b = e.target.closest('[data-tijd],[data-actie]');
@@ -283,7 +312,7 @@ document.addEventListener('click', e => {
   if (b.dataset.actie === 'verzoek') {
     melding('Vriendverzoek verstuurd');
   } else if (b.dataset.actie === 'rematch') {
-    location.href = 'chess.html?tijd=10';
+    location.href = 'chess.html?tijd=' + (b.dataset.tijdRematch || 10);
   } else if (b.dataset.tijd !== undefined) {
     location.href = 'chess.html?tijd=' + b.dataset.tijd;
   }
