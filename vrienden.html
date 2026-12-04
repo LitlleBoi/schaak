@@ -5,5 +5,21 @@
 <link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="style.css"></head>
 <body class="bord"><header class="nav"><a href="index.html"><img class="logo" src="img/logo.png" alt="Chess.com"></a><a class="knop-nav" href="spelen.html">Spelen</a><a class="knop-nav actief" href="vrienden.html">Vrienden</a><a class="knop-nav" href="profiel.html">Profiel</a><a class="knop-nav" href="#" id="uitloggen">Uitloggen</a></header>
-<main class=""><section class="kaart"><h2>Vrienden</h2><div id="vriendenLijst" class="lijst"></div></section></main><div class="melding" id="melding"></div>
-<script src="app.js"></script><script>vulSpelen(true)</script></body></html>
+<main class="">
+  <section class="kaart">
+    <h2>Vriend toevoegen</h2>
+    <form id="vriendForm" style="display:flex; gap:8px; width:100%;">
+      <input id="vriendNaam" class="veld" style="height:44px; font-size:16px; padding:0 14px; border-radius:18px;" placeholder="Gebruikersnaam" autocomplete="off" required>
+      <button class="klein" type="submit" style="padding:0 16px;">Stuur</button>
+    </form>
+  </section>
+  <section class="kaart">
+    <h2>Verzoeken</h2>
+    <div id="verzoekenLijst" class="lijst" style="width:100%; display:flex; flex-direction:column; gap:10px;"></div>
+  </section>
+  <section class="kaart">
+    <h2>Vrienden</h2>
+    <div id="vriendenLijst" class="lijst" style="width:100%; display:flex; flex-direction:column; gap:10px;"></div>
+  </section>
+</main><div class="melding" id="melding"></div>
+<script src="app.js"></script><script>vulVrienden()</script></body></html>

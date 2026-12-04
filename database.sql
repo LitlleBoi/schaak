@@ -40,3 +40,15 @@ CREATE TABLE IF NOT EXISTS `partijen` (
   `gespeeld_op` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   INDEX (`wit`), INDEX (`zwart`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 4. Vriendschappen: status 'verzoek' (van_id vroeg naar_id) of 'vrienden'
+CREATE TABLE IF NOT EXISTS `vriendschappen` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `van_id` INT NOT NULL,
+  `naar_id` INT NOT NULL,
+  `status` VARCHAR(10) NOT NULL DEFAULT 'verzoek',
+  `aangemaakt_op` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE KEY (`van_id`, `naar_id`),
+  FOREIGN KEY (`van_id`) REFERENCES `gebruikers`(`id`) ON DELETE CASCADE,
+  FOREIGN KEY (`naar_id`) REFERENCES `gebruikers`(`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

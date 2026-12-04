@@ -203,14 +203,8 @@ $('#loginForm')?.addEventListener('submit', async e => {
 // -----------------------------------------------------------------------------
 // STAP 6: Speelpagina en Profielfuncties
 // -----------------------------------------------------------------------------
-const vrienden = []; // nog geen echte vriendenlijst: geen nep-namen tonen
 const redenTekst = { schaakmat: 'schaakmat', tijd: 'op tijd', opgave: 'opgegeven', remise: 'remise', verlaten: 'verlaten' };
 const pion = `<div class="pion"><img src="img/pion.png" alt=""></div>`;
-const tijdKnoppen = `
-  <button class="klein" data-tijd="10">10 min</button>
-  <button class="klein" data-tijd="5">5 min</button>
-  <button class="klein" data-tijd="3">3 min</button>
-`;
 
 function vulSpelen() {
   const g = gebruiker();
@@ -220,21 +214,7 @@ function vulSpelen() {
     return;
   }
 
-  const v = $('#vriendenLijst');
-  if (v) {
-    v.innerHTML = vrienden.length === 0
-      ? '<p style="text-align:center; opacity:0.85;">Je hebt nog geen vrienden.</p>'
-      : vrienden.map(f => `
-      <div class="rij">
-        ${pion}
-        <div class="info">
-          <span>${f.naam} (${f.elo})</span>
-          ${tijdKnoppen}
-        </div>
-      </div>
-    `).join('');
-  }
-
+  laadVrienden();
   if ($('#geschiedenis')) laadGeschiedenis();
 
   // Privékamer aanmaken
@@ -253,6 +233,112 @@ function vulSpelen() {
     location.href = `chess.html?kamer=${code}`;
   });
 }
+
+// -----------------------------------------------------------------------------
+// STAP 7: Vrienden (verzoeken sturen, accepteren, weigeren, verwijderen)
+// -----------------------------------------------------------------------------
+const tekstRegel = t => `<p style="text-align:center; opacity:0.85;">${t}</p>`;
+
+// Vriend-API aanroepen met het token van de ingelogde gebruiker
+async function vriendApi(url, body = {}) {
+  const g = gebruiker();
+  if (!g?.token) return { success: false, code: 'NIET_INGELOGD', fout: 'Log opnieuw in.' };
+  try {
+    return await postJson(url, { ...body, token: g.token });
+  } catch (e) {
+    return { success: false, fout: 'Kon geen verbinding maken met de server.' };
+  }
+}
+
+// Vriendverzoek sturen (vanuit het formulier of de geschiedenis)
+async function stuurVriendverzoek(naam) {
+  const data = await vriendApi('/api/vriendverzoek', { naam });
+  melding(data.success ? data.bericht : data.fout);
+  if (data.success) laadVrienden();
+  return data.success;
+}
+
+const persoonRij = (p, knoppen) => `
+  <div class="rij" style="align-items:center;">
+    ${pion}
+    <div class="info">
+      <span style="font-size:15px;">${veilig(p.naam)} (${p.elo})</span>
+      ${knoppen}
+    </div>
+  </div>`;
+
+// Haalt vrienden + verzoeken op en vult de lijsten op de pagina en het teller-bolletje in de menubalk
+async function laadVrienden() {
+  const data = await vriendApi('/api/vrienden');
+  const vLijst = $('#vriendenLijst');
+  const zLijst = $('#verzoekenLijst');
+  if (!data.success) {
+    if (vLijst) vLijst.innerHTML = tekstRegel(veilig(data.fout || 'Kon je vrienden niet laden.'));
+    return;
+  }
+
+  // Aantal binnengekomen verzoeken in de menubalk tonen
+  const navLink = document.querySelector('.nav a[href="vrienden.html"]');
+  if (navLink) navLink.textContent = data.inkomend.length ? `Vrienden (${data.inkomend.length})` : 'Vrienden';
+
+  if (vLijst) {
+    const opVriendenPagina = !!zLijst;
+    let html = data.vrienden.length === 0
+      ? tekstRegel('Je hebt nog geen vrienden.')
+      : data.vrienden.map(v => persoonRij(v, opVriendenPagina
+          ? `<button class="klein" data-vriend-weg="${v.id}" data-naam="${veilig(v.naam)}">Verwijderen</button>`
+          : '')).join('');
+    // Op de speelpagina een verwijzing naar openstaande verzoeken
+    if (!opVriendenPagina && data.inkomend.length) {
+      html = tekstRegel(`<a href="vrienden.html" style="color:#ffd54a; font-weight:bold;">📨 ${data.inkomend.length} nieuw vriendverzoek${data.inkomend.length > 1 ? 'en' : ''}</a>`) + html;
+    }
+    vLijst.innerHTML = html;
+  }
+
+  if (zLijst) {
+    const inkomend = data.inkomend.map(v => persoonRij(v, `
+      <button class="klein" data-verzoek-ja="${v.id}">Accepteren</button>
+      <button class="klein" data-verzoek-nee="${v.id}" style="background:#9a3d3d; box-shadow:0 3px 0 #642828;">Weigeren</button>`)).join('');
+    const uitgaand = data.uitgaand.map(v => persoonRij(v, `
+      <span style="opacity:0.85;">Verzoek verstuurd</span>
+      <button class="klein" data-vriend-weg="${v.id}" data-naam="">Intrekken</button>`)).join('');
+    zLijst.innerHTML = (inkomend || uitgaand) ? inkomend + uitgaand : tekstRegel('Geen openstaande verzoeken.');
+  }
+}
+
+function vulVrienden() {
+  if (!gebruiker()) return location.replace('login.html');
+  laadVrienden();
+  // Elke 15 seconden verversen, zodat nieuwe verzoeken vanzelf verschijnen
+  setInterval(() => { if (!document.hidden) laadVrienden(); }, 15000);
+
+  $('#vriendForm')?.addEventListener('submit', async e => {
+    e.preventDefault();
+    const veld = $('#vriendNaam');
+    const naam = veld.value.trim();
+    if (!naam) return;
+    if (await stuurVriendverzoek(naam)) veld.value = '';
+  });
+}
+
+// Knoppen in de vriendenlijsten
+document.addEventListener('click', async e => {
+  const b = e.target.closest('[data-verzoek-ja],[data-verzoek-nee],[data-vriend-weg]');
+  if (!b) return;
+  b.disabled = true;
+  let data;
+  if (b.dataset.verzoekJa || b.dataset.verzoekNee) {
+    const accepteren = !!b.dataset.verzoekJa;
+    data = await vriendApi('/api/vriendverzoek/reactie', { id: b.dataset.verzoekJa || b.dataset.verzoekNee, accepteren });
+    if (data.success) melding(accepteren ? 'Vriendverzoek geaccepteerd 🎉' : 'Vriendverzoek geweigerd');
+  } else {
+    if (b.dataset.naam && !confirm(`${b.dataset.naam} verwijderen als vriend?`)) { b.disabled = false; return; }
+    data = await vriendApi('/api/vriend/verwijderen', { id: b.dataset.vriendWeg });
+    if (data.success) melding(b.dataset.naam ? 'Vriend verwijderd' : 'Verzoek ingetrokken');
+  }
+  if (!data.success) melding(data.fout || 'Er ging iets mis');
+  laadVrienden();
+});
 
 // Echte geschiedenis ophalen uit de database (laatste 20 partijen)
 const veilig = t => String(t ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -297,7 +383,7 @@ async function laadGeschiedenis() {
           <span>${veilig(p.tegenstander)}${p.tegenstanderElo != null ? ` (${p.tegenstanderElo})` : ''}</span>
           <span style="font-size:13px; opacity:0.85;">${uitslag} (${redenTekst[p.reden] || p.reden}) · ${p.tijd || 10} min als ${p.kleur} · ${datum}</span>
           <button class="klein" data-actie="rematch" data-tijd-rematch="${p.tijd || 10}">Rematch</button>
-          <button class="klein" data-actie="verzoek">Vriendverzoek</button>
+          <button class="klein" data-actie="verzoek" data-naam="${veilig(p.tegenstander)}">Vriendverzoek</button>
         </div>
       </div>
     `;
@@ -310,7 +396,7 @@ document.addEventListener('click', e => {
   if (!b) return;
 
   if (b.dataset.actie === 'verzoek') {
-    melding('Vriendverzoek verstuurd');
+    stuurVriendverzoek(b.dataset.naam);
   } else if (b.dataset.actie === 'rematch') {
     location.href = 'chess.html?tijd=' + (b.dataset.tijdRematch || 10);
   } else if (b.dataset.tijd !== undefined) {
@@ -381,6 +467,9 @@ function vulProfiel() {
     if (confirm('Weet je zeker dat je je profielfoto wilt verwijderen?')) slaFotoOp(null);
   });
 }
+
+// Op andere pagina's (zoals profiel) alleen het aantal vriendverzoeken in de menubalk tonen
+if (gebruiker() && !['spelen', 'vrienden'].includes(pad) && document.querySelector('.nav a[href="vrienden.html"]')) laadVrienden();
 
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('sw.js').catch(() => {});

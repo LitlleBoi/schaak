@@ -160,6 +160,16 @@ async function maakPostgresTabel(database) {
       gespeeld_op TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     )
   `);
+  await database.query(`
+    CREATE TABLE IF NOT EXISTS vriendschappen (
+      id SERIAL PRIMARY KEY,
+      van_id INT NOT NULL REFERENCES gebruikers(id) ON DELETE CASCADE,
+      naar_id INT NOT NULL REFERENCES gebruikers(id) ON DELETE CASCADE,
+      status VARCHAR(10) NOT NULL DEFAULT 'verzoek',
+      aangemaakt_op TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE (van_id, naar_id)
+    )
+  `);
 }
 
 // Initialiseer of haal de database op (met automatische herverbinding)
@@ -179,7 +189,7 @@ async function getDatabase() {
       const pgDb = maakPostgresDb();
       await maakPostgresTabel(pgDb);
       db = pgDb;
-      console.log('✅ PostgreSQL Database verbonden & tabellen `gebruikers` en `partijen` zijn klaar!');
+      console.log('✅ PostgreSQL Database verbonden & tabellen zijn klaar!');
       return db;
     }
 
@@ -253,7 +263,21 @@ async function getDatabase() {
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
     `);
 
-    console.log('✅ MySQL Database verbonden & tabellen `gebruikers` en `partijen` zijn klaar!');
+    // Vriendschappen: status 'verzoek' (van_id vroeg naar_id) of 'vrienden'
+    await db.query(`
+      CREATE TABLE IF NOT EXISTS \`vriendschappen\` (
+        \`id\` INT AUTO_INCREMENT PRIMARY KEY,
+        \`van_id\` INT NOT NULL,
+        \`naar_id\` INT NOT NULL,
+        \`status\` VARCHAR(10) NOT NULL DEFAULT 'verzoek',
+        \`aangemaakt_op\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE KEY (\`van_id\`, \`naar_id\`),
+        FOREIGN KEY (\`van_id\`) REFERENCES \`gebruikers\`(\`id\`) ON DELETE CASCADE,
+        FOREIGN KEY (\`naar_id\`) REFERENCES \`gebruikers\`(\`id\`) ON DELETE CASCADE
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+    `);
+
+    console.log('✅ MySQL Database verbonden & tabellen zijn klaar!');
     return db;
   } catch (err) {
     db = null;
@@ -589,6 +613,140 @@ app.post('/api/geschiedenis', async (req, res) => {
   } catch (err) {
     console.error('Fout bij ophalen geschiedenis:', err);
     return res.status(500).json({ success: false, fout: 'Database fout bij ophalen van de geschiedenis.' });
+  }
+});
+
+// -----------------------------------------------------------------------------
+// VRIENDEN: verzoeken sturen, accepteren, weigeren en vrienden verwijderen
+// -----------------------------------------------------------------------------
+// Controleert token en database; geeft { database, gebruikerId } terug of stuurt zelf een fout
+async function vriendenStart(req, res) {
+  const gebruikerId = controleerToken(req.body.token);
+  if (!gebruikerId) {
+    res.status(401).json({ success: false, code: 'NIET_INGELOGD', fout: 'Je sessie is verlopen. Log opnieuw in.' });
+    return null;
+  }
+  const database = await getDatabase();
+  if (!database) {
+    res.status(503).json({ success: false, code: 'MYSQL_OFFLINE', fout: dbOfflineTekst() });
+    return null;
+  }
+  return { database, gebruikerId };
+}
+
+function vriendenFout(res, err) {
+  console.error('Fout bij vrienden:', err);
+  return res.status(500).json({ success: false, fout: 'Database fout bij vrienden.' });
+}
+
+// Overzicht: vrienden, binnengekomen verzoeken en verstuurde verzoeken
+app.post('/api/vrienden', async (req, res) => {
+  const start = await vriendenStart(req, res);
+  if (!start) return;
+  const { database, gebruikerId: ik } = start;
+  try {
+    const [rijen] = await database.query(
+      `SELECT v.id, v.status, v.van_id, g.gebruikersnaam AS naam, g.elo
+         FROM vriendschappen v
+         JOIN gebruikers g ON g.id = CASE WHEN v.van_id = ? THEN v.naar_id ELSE v.van_id END
+        WHERE v.van_id = ? OR v.naar_id = ?
+        ORDER BY g.gebruikersnaam`,
+      [ik, ik, ik]
+    );
+    const persoon = r => ({ id: r.id, naam: r.naam, elo: r.elo });
+    return res.json({
+      success: true,
+      vrienden: rijen.filter(r => r.status === 'vrienden').map(persoon),
+      inkomend: rijen.filter(r => r.status === 'verzoek' && r.van_id !== ik).map(persoon),
+      uitgaand: rijen.filter(r => r.status === 'verzoek' && r.van_id === ik).map(persoon)
+    });
+  } catch (err) {
+    return vriendenFout(res, err);
+  }
+});
+
+// Vriendverzoek sturen op gebruikersnaam
+app.post('/api/vriendverzoek', async (req, res) => {
+  const start = await vriendenStart(req, res);
+  if (!start) return;
+  const { database, gebruikerId: ik } = start;
+  const naam = String(req.body.naam || '').trim();
+  if (!naam) return res.status(400).json({ success: false, fout: 'Vul een gebruikersnaam in.' });
+
+  try {
+    const [gevonden] = await database.query(
+      'SELECT id, gebruikersnaam FROM gebruikers WHERE LOWER(gebruikersnaam) = LOWER(?)',
+      [naam]
+    );
+    if (gevonden.length === 0) {
+      return res.status(404).json({ success: false, fout: `Er bestaat geen speler "${naam}".` });
+    }
+    const ander = gevonden[0];
+    if (ander.id === ik) {
+      return res.status(400).json({ success: false, fout: 'Je kunt jezelf geen vriendverzoek sturen.' });
+    }
+
+    const [bestaand] = await database.query(
+      'SELECT id, van_id, status FROM vriendschappen WHERE (van_id = ? AND naar_id = ?) OR (van_id = ? AND naar_id = ?)',
+      [ik, ander.id, ander.id, ik]
+    );
+    if (bestaand.length > 0) {
+      const v = bestaand[0];
+      if (v.status === 'vrienden') {
+        return res.json({ success: false, fout: `Jij en ${ander.gebruikersnaam} zijn al vrienden.` });
+      }
+      if (v.van_id === ik) {
+        return res.json({ success: false, fout: `Je hebt ${ander.gebruikersnaam} al een verzoek gestuurd.` });
+      }
+      // De ander had jou al een verzoek gestuurd: dan zijn jullie nu meteen vrienden
+      await database.query("UPDATE vriendschappen SET status = 'vrienden' WHERE id = ?", [v.id]);
+      return res.json({ success: true, vrienden: true, bericht: `Jij en ${ander.gebruikersnaam} zijn nu vrienden!` });
+    }
+
+    await database.query('INSERT INTO vriendschappen (van_id, naar_id) VALUES (?, ?)', [ik, ander.id]);
+    console.log(`🤝 Vriendverzoek van #${ik} naar ${ander.gebruikersnaam}`);
+    return res.json({ success: true, bericht: `Vriendverzoek gestuurd naar ${ander.gebruikersnaam}.` });
+  } catch (err) {
+    if (err.code === 'ER_DUP_ENTRY') return res.json({ success: false, fout: 'Dit verzoek bestaat al.' });
+    return vriendenFout(res, err);
+  }
+});
+
+// Binnengekomen verzoek accepteren of weigeren
+app.post('/api/vriendverzoek/reactie', async (req, res) => {
+  const start = await vriendenStart(req, res);
+  if (!start) return;
+  const { database, gebruikerId: ik } = start;
+  const id = Number(req.body.id);
+  try {
+    const [result] = req.body.accepteren
+      ? await database.query("UPDATE vriendschappen SET status = 'vrienden' WHERE id = ? AND naar_id = ? AND status = 'verzoek'", [id, ik])
+      : await database.query("DELETE FROM vriendschappen WHERE id = ? AND naar_id = ? AND status = 'verzoek'", [id, ik]);
+    if (result.affectedRows === 0) {
+      return res.status(404).json({ success: false, fout: 'Dit verzoek bestaat niet meer.' });
+    }
+    return res.json({ success: true });
+  } catch (err) {
+    return vriendenFout(res, err);
+  }
+});
+
+// Vriend verwijderen of een verstuurd verzoek intrekken
+app.post('/api/vriend/verwijderen', async (req, res) => {
+  const start = await vriendenStart(req, res);
+  if (!start) return;
+  const { database, gebruikerId: ik } = start;
+  try {
+    const [result] = await database.query(
+      'DELETE FROM vriendschappen WHERE id = ? AND (van_id = ? OR naar_id = ?)',
+      [Number(req.body.id), ik, ik]
+    );
+    if (result.affectedRows === 0) {
+      return res.status(404).json({ success: false, fout: 'Niet gevonden.' });
+    }
+    return res.json({ success: true });
+  } catch (err) {
+    return vriendenFout(res, err);
   }
 });
 
